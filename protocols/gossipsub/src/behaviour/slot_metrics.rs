@@ -328,8 +328,8 @@ impl MeshSlotData {
         self.slot_map.clear();
     }
 
-    /// This function verifies that the MeshSlotData is synchronized perfectly with the mesh:
-    pub fn verify_mesh_slots(&self, mesh: &BTreeSet<PeerId>) -> Result<(), String> {
+    /// This function verifies that the MeshSlotData is synchronized perfectly with the mesh
+    pub fn validate_mesh_slots(&self, mesh: &BTreeSet<PeerId>) -> Result<(), String> {
         let mut result = true;
         let mut errors = String::new();
         // No peers are in the slot_map that aren't in the mesh
@@ -358,10 +358,10 @@ impl MeshSlotData {
         }
 
         // vacant_slots.len() + slot_map.len() == metrics_vec.len() + 1
-        if self.vacant_slots.len() + self.slot_map.len() != self.metrics_vec.len() + 1 {
+        if self.vacant_slots.len() + self.slot_map.len() + 1 != self.metrics_vec.len() {
             result = false;
             let message = format!(
-                "metrics_event[{}] vacant_slots.len()[{}] + slot_map.len()[{}] != metrics_vec.len()[{}] + 1",
+                "metrics_event[{}] vacant_slots.len()[{}] + slot_map.len()[{}] + 1 != metrics_vec.len()[{}]",
                     self.topic, self.vacant_slots.len(), self.slot_map.len(), self.metrics_vec.len(),
             );
             errors.push_str(message.as_str());
