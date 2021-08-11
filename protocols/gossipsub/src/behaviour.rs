@@ -2650,6 +2650,12 @@ where
             for peer_id in mesh_peers {
                 if Some(peer_id) != propagation_source && Some(peer_id) != message.source.as_ref() {
                     recipient_peers.insert(*peer_id);
+                    debug_assert!(
+                        self.connected_peers.contains_key(peer_id),
+                        "Peer {} exists in mesh for topic {} but does not exist in connected_peers!",
+                        peer_id,
+                        topic
+                    );
                 }
             }
         }
@@ -3034,7 +3040,7 @@ where
                 Some(topics) => (topics),
                 None => {
                     debug_assert!(
-                        self.blacklisted_peers.contains(peer_id),
+                        !self.blacklisted_peers.contains(peer_id),
                         "Disconnected node not in connected list"
                     );
                     return;
