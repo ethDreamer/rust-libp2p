@@ -18,6 +18,8 @@
 // FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 // DEALINGS IN THE SOFTWARE.
 
+mod slot_metrics;
+
 use std::{
     cmp::{max, Ordering},
     collections::HashSet,
@@ -46,6 +48,9 @@ use libp2p_swarm::{
 };
 
 use crate::backoff::BackoffStorage;
+use crate::behaviour::slot_metrics::{
+    MeshSlotData, SlotChurnMetric, SlotMessageMetric, SlotMetrics,
+};
 use crate::config::{GossipsubConfig, ValidationMode};
 use crate::error::{PublishError, SubscriptionError, ValidationError};
 use crate::gossip_promises::GossipPromises;
@@ -63,6 +68,7 @@ use crate::types::{
 };
 use crate::types::{GossipsubRpc, PeerConnections, PeerKind};
 use crate::{rpc_proto, TopicScoreParams};
+use std::cell::RefCell;
 use std::{cmp::Ordering::Equal, fmt::Debug};
 
 #[cfg(test)]
@@ -195,6 +201,25 @@ impl From<MessageAuthenticity> for PublishConfig {
 type GossipsubNetworkBehaviourAction =
     NetworkBehaviourAction<Arc<GossipsubHandlerIn>, GossipsubEvent>;
 
+/// This macro exists for convenience. It could've been written as a function but then
+/// that function would need to borrow all of &mut self instead of just &mut self.slot_data.
+/// This also ensures error messages are written in the same format as all other metrics_event
+/// error messages.
+macro_rules! churn_slot {
+    ($self: expr, $topic_hash: expr, $peer_id: ident, $churn_reason: expr) => {{
+        match $self
+            .mesh_slot_data
+            .get_mut(&$topic_hash)
+        {
+            Some(slot_data) => slot_data.churn_slot(&$peer_id, $churn_reason),
+            None => warn!(
+                "metrics_event[{}]: [slot --] increment {} peer {} FAILURE [retrieving slot_data]",
+                $topic_hash, <SlotChurnMetric as Into<&'static str>>::into($churn_reason), $peer_id,
+            ),
+        }
+    }};
+}
+
 /// Network behaviour that handles the gossipsub protocol.
 ///
 /// NOTE: Initialisation requires a [`MessageAuthenticity`] and [`GossipsubConfig`] instance. If
@@ -246,6 +271,12 @@ pub struct Gossipsub<
 
     /// Overlay network of connected peers - Maps topics to connected gossipsub peers.
     mesh: HashMap<TopicHash, BTreeSet<PeerId>>,
+
+    /// Map of Topic to MeshSlotData
+    mesh_slot_data: HashMap<TopicHash, MeshSlotData>,
+
+    /// Map of Topics that have been left since the last call to slot_metrics_topics()
+    recently_left_topics: RefCell<HashSet<TopicHash>>,
 
     /// Map of topics to list of peers that we publish to, but don't subscribe to.
     fanout: HashMap<TopicHash, BTreeSet<PeerId>>,
@@ -396,6 +427,8 @@ where
             explicit_peers: HashSet::new(),
             blacklisted_peers: HashSet::new(),
             mesh: HashMap::new(),
+            mesh_slot_data: HashMap::new(),
+            recently_left_topics: RefCell::new(HashSet::new()),
             fanout: HashMap::new(),
             fanout_last_pub: HashMap::new(),
             backoffs: BackoffStorage::new(
@@ -433,6 +466,32 @@ where
         self.mesh.keys()
     }
 
+    /// Lists the hashes of the topics we are currently subscribed to or have recently left since the last time this function was called.
+    pub fn slot_metrics_topics(&self) -> impl Iterator<Item = TopicHash> {
+        match self.recently_left_topics.try_borrow_mut() {
+            Ok(mut left_topics) => self
+                .mesh
+                .keys()
+                .cloned()
+                // It's possible that it's been a long time since this function was called,
+                // in which case we might have resubscribed to topics we previously left
+                .chain(left_topics.drain().filter(|t| !self.mesh.contains_key(t)))
+                .collect::<Vec<_>>()
+                .into_iter(),
+            Err(e) => {
+                error!(
+                    "slot_metric_topics(): Unable to borrow_mut recently_left_topics! Err({:?})",
+                    e
+                );
+                self.mesh_slot_data
+                    .keys()
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .into_iter()
+            }
+        }
+    }
+
     /// Lists all mesh peers for a certain topic hash.
     pub fn mesh_peers(&self, topic_hash: &TopicHash) -> impl Iterator<Item = &PeerId> {
         self.mesh
@@ -456,6 +515,13 @@ where
         self.peer_topics
             .iter()
             .map(|(peer_id, topic_set)| (peer_id, topic_set.iter().collect()))
+    }
+
+    pub fn slot_metrics_for_topic(
+        &self,
+        topic: &TopicHash,
+    ) -> Option<impl Iterator<Item = &SlotMetrics>> {
+        self.mesh_slot_data.get(topic).map(|s| s.slot_iter())
     }
 
     /// Lists all known peers and their associated protocol.
@@ -741,11 +807,40 @@ where
                         return Ok(false);
                     }
                 };
-                self.forward_msg(msg_id, raw_message, Some(propagation_source))?;
+                self.forward_msg(msg_id, raw_message.clone(), Some(propagation_source))?;
+                self.mesh_slot_data
+                    .entry(raw_message.topic.clone())
+                    .or_insert_with(|| MeshSlotData::new(raw_message.topic.clone()))
+                    .increment_message_metric(
+                        propagation_source,
+                        SlotMessageMetric::MessagesValidated,
+                    );
                 return Ok(true);
             }
-            MessageAcceptance::Reject => RejectReason::ValidationFailed,
-            MessageAcceptance::Ignore => RejectReason::ValidationIgnored,
+            MessageAcceptance::Reject => {
+                if let Some(raw_message) = self.mcache.validate(msg_id) {
+                    self.mesh_slot_data
+                        .entry(raw_message.topic.clone())
+                        .or_insert_with(|| MeshSlotData::new(raw_message.topic.clone()))
+                        .increment_message_metric(
+                            propagation_source,
+                            SlotMessageMetric::MessagesRejected,
+                        );
+                }
+                RejectReason::ValidationFailed
+            }
+            MessageAcceptance::Ignore => {
+                if let Some(raw_message) = self.mcache.validate(msg_id) {
+                    self.mesh_slot_data
+                        .entry(raw_message.topic.clone())
+                        .or_insert_with(|| MeshSlotData::new(raw_message.topic.clone()))
+                        .increment_message_metric(
+                            propagation_source,
+                            SlotMessageMetric::MessagesIgnored,
+                        );
+                }
+                RejectReason::ValidationIgnored
+            }
         };
 
         if let Some(raw_message) = self.mcache.remove(msg_id) {
@@ -854,6 +949,19 @@ where
         }
     }
 
+    /// This is just a utility function to verify everything is in order between the
+    /// mesh and the mesh_slot_data. It's useful for debugging.
+    #[allow(dead_code)]
+    fn validate_mesh_slots_for_topic(&self, topic: &TopicHash) -> Result<(), String> {
+        match self.mesh_slot_data.get(topic) {
+            Some(slot_data) => match self.mesh.get(topic) {
+                Some(mesh_peers) => slot_data.validate_mesh_slots(mesh_peers),
+                None => Err(format!("metrics_event[{}] no mesh_peers for topic", topic)),
+            },
+            None => Err(format!("metrics_event[{}]: no slot_data for topic", topic)),
+        }
+    }
+
     /// Gossipsub JOIN(topic) - adds topic peers to mesh and sends them GRAFT messages.
     fn join(&mut self, topic_hash: &TopicHash) {
         debug!("Running JOIN for topic: {:?}", topic_hash);
@@ -929,6 +1037,11 @@ where
             mesh_peers.extend(new_peers);
         }
 
+        self.mesh_slot_data
+            .entry(topic_hash.clone())
+            .or_insert_with(|| MeshSlotData::new(topic_hash.clone()))
+            .assign_slots_to_peers(added_peers.iter().cloned());
+
         for peer_id in added_peers {
             // Send a GRAFT control message
             debug!("JOIN: Sending Graft message to peer: {:?}", peer_id);
@@ -953,7 +1066,19 @@ where
                 &self.connected_peers,
             );
         }
-        debug!("Completed JOIN for topic: {:?}", topic_hash);
+
+        #[cfg(debug_assertions)]
+        {
+            let validation_result = self.validate_mesh_slots_for_topic(topic_hash);
+            debug_assert!(
+                validation_result.is_ok(),
+                "metrics_event: validate_mesh_slots_for_topic({}) failed! Err({})",
+                topic_hash,
+                validation_result.err().unwrap()
+            );
+        }
+
+        trace!("Completed JOIN for topic: {:?}", topic_hash);
     }
 
     /// Creates a PRUNE gossipsub action.
@@ -1034,6 +1159,13 @@ where
                     &self.connected_peers,
                 );
             }
+
+            if let Some(slot_data) = self.mesh_slot_data.get_mut(topic_hash) {
+                slot_data.churn_all_slots(SlotChurnMetric::ChurnLeave);
+            }
+            self.recently_left_topics
+                .get_mut()
+                .insert(topic_hash.clone());
         }
         debug!("Completed LEAVE for topic: {:?}", topic_hash);
     }
@@ -1330,6 +1462,11 @@ where
                         peer_id, &topic_hash
                     );
                     peers.insert(*peer_id);
+                    self.mesh_slot_data
+                        .entry(topic_hash.clone())
+                        .or_insert_with(|| MeshSlotData::new(topic_hash.clone()))
+                        .assign_slot_if_unassigned(*peer_id);
+
                     // If the peer did not previously exist in any mesh, inform the handler
                     peer_added_to_mesh(
                         *peer_id,
@@ -1392,9 +1529,10 @@ where
         topic_hash: &TopicHash,
         backoff: Option<u64>,
         always_update_backoff: bool,
+        churn_reason: SlotChurnMetric,
     ) {
         let mut update_backoff = always_update_backoff;
-        if let Some(peers) = self.mesh.get_mut(&topic_hash) {
+        if let Some(peers) = self.mesh.get_mut(topic_hash) {
             // remove the peer if it exists in the mesh
             if peers.remove(peer_id) {
                 debug!(
@@ -1418,6 +1556,7 @@ where
                     &mut self.events,
                     &self.connected_peers,
                 );
+                churn_slot!(self, topic_hash, peer_id, churn_reason);
             }
         }
         if update_backoff {
@@ -1441,8 +1580,13 @@ where
         let (below_threshold, score) =
             self.score_below_threshold(peer_id, |pst| pst.accept_px_threshold);
         for (topic_hash, px, backoff) in prune_data {
-            self.remove_peer_from_mesh(peer_id, &topic_hash, backoff, true);
-
+            self.remove_peer_from_mesh(
+                peer_id,
+                &topic_hash,
+                backoff,
+                true,
+                SlotChurnMetric::ChurnPrune,
+            );
             if self.mesh.contains_key(&topic_hash) {
                 //connect to px peers
                 if !px.is_empty() {
@@ -1597,6 +1741,11 @@ where
         mut raw_message: RawGossipsubMessage,
         propagation_source: &PeerId,
     ) {
+        self.mesh_slot_data
+            .entry(raw_message.topic.clone())
+            .or_insert_with(|| MeshSlotData::new(raw_message.topic.clone()))
+            .increment_message_metric(propagation_source, SlotMessageMetric::MessagesAll);
+
         let fast_message_id = self.config.fast_message_id(&raw_message);
         if let Some(fast_message_id) = fast_message_id.as_ref() {
             if let Some(msg_id) = self.fast_messsage_id_cache.get(fast_message_id) {
@@ -1648,10 +1797,15 @@ where
             }
             return;
         }
-        debug!(
+        trace!(
             "Put message {:?} in duplicate_cache and resolve promises",
             msg_id
         );
+
+        self.mesh_slot_data
+            .entry(raw_message.topic.clone())
+            .or_insert_with(|| MeshSlotData::new(raw_message.topic.clone()))
+            .increment_message_metric(propagation_source, SlotMessageMetric::MessagesFirst);
 
         // Tells score that message arrived (but is maybe not fully validated yet).
         // Consider the message as delivered for gossip promises.
@@ -1858,7 +2012,13 @@ where
 
         // remove unsubscribed peers from the mesh if it exists
         for (peer_id, topic_hash) in unsubscribed_peers {
-            self.remove_peer_from_mesh(&peer_id, &topic_hash, None, false);
+            self.remove_peer_from_mesh(
+                &peer_id,
+                &topic_hash,
+                None,
+                false,
+                SlotChurnMetric::ChurnUnsubscribed,
+            );
         }
 
         // Potentially inform the handler if we have added this peer to a mesh for the first time.
@@ -1872,6 +2032,13 @@ where
                 &mut self.events,
                 &self.connected_peers,
             );
+        }
+
+        for topic in &topics_to_graft {
+            self.mesh_slot_data
+                .entry(topic.clone())
+                .or_insert_with(|| MeshSlotData::new(topic.clone()))
+                .assign_slot_if_unassigned(*propagation_source);
         }
 
         // If we need to send grafts to peer, do so immediately, rather than waiting for the
@@ -1917,7 +2084,7 @@ where
 
     /// Heartbeat function which shifts the memcache and updates the mesh.
     fn heartbeat(&mut self) {
-        debug!("Starting heartbeat");
+        trace!("Starting heartbeat");
 
         self.heartbeat_ticks += 1;
 
@@ -1950,12 +2117,18 @@ where
             _ => 0.0,
         };
 
+        #[cfg(debug_assertions)]
+        let mut modified_topics = HashSet::new();
         // maintain the mesh for each topic
         for (topic_hash, peers) in self.mesh.iter_mut() {
             let explicit_peers = &self.explicit_peers;
             let backoffs = &self.backoffs;
             let topic_peers = &self.topic_peers;
             let outbound_peers = &self.outbound_peers;
+            let slot_data = self
+                .mesh_slot_data
+                .entry(topic_hash.clone())
+                .or_insert_with(|| MeshSlotData::new(topic_hash.clone()));
 
             // drop all peers with negative score, without PX
             // if there is at some point a stable retain method for BTreeSet the following can be
@@ -1964,7 +2137,7 @@ where
                 .iter()
                 .filter(|&p| {
                     if score(p) < 0.0 {
-                        debug!(
+                        trace!(
                             "HEARTBEAT: Prune peer {:?} with negative score [score = {}, topic = \
                              {}]",
                             p,
@@ -1983,7 +2156,11 @@ where
                 .cloned()
                 .collect();
             for peer in to_remove {
+                // increment ChurnScore and vacate slot
+                slot_data.churn_slot(&peer, SlotChurnMetric::ChurnScore);
                 peers.remove(&peer);
+                #[cfg(debug_assertions)]
+                modified_topics.insert(topic_hash.clone());
             }
 
             // too little peers - add some
@@ -2013,8 +2190,11 @@ where
                     current_topic.push(topic_hash.clone());
                 }
                 // update the mesh
-                debug!("Updating mesh, new mesh: {:?}", peer_list);
+                trace!("Updating mesh, adding to mesh: {:?}", peer_list);
+                slot_data.assign_slots_to_peers(peer_list.iter().cloned());
                 peers.extend(peer_list);
+                #[cfg(debug_assertions)]
+                modified_topics.insert(topic_hash.clone());
             }
 
             // too many peers - remove some
@@ -2061,6 +2241,10 @@ where
                             outbound -= 1;
                         }
                     }
+                    // increment ChurnExcess and vacate slot
+                    slot_data.churn_slot(&peer, SlotChurnMetric::ChurnExcess);
+                    #[cfg(debug_assertions)]
+                    modified_topics.insert(topic_hash.clone());
 
                     // remove the peer
                     peers.remove(&peer);
@@ -2096,8 +2280,11 @@ where
                         current_topic.push(topic_hash.clone());
                     }
                     // update the mesh
-                    debug!("Updating mesh, new mesh: {:?}", peer_list);
+                    trace!("Updating mesh, adding to mesh: {:?}", peer_list);
+                    slot_data.assign_slots_to_peers(peer_list.iter().cloned());
                     peers.extend(peer_list);
+                    #[cfg(debug_assertions)]
+                    modified_topics.insert(topic_hash.clone());
                 }
             }
 
@@ -2156,7 +2343,10 @@ where
                             "Opportunistically graft in topic {} with peers {:?}",
                             topic_hash, peer_list
                         );
+                        slot_data.assign_slots_to_peers(peer_list.iter().cloned());
                         peers.extend(peer_list);
+                        #[cfg(debug_assertions)]
+                        modified_topics.insert(topic_hash.clone());
                     }
                 }
             }
@@ -2192,7 +2382,7 @@ where
                 match self.peer_topics.get(peer) {
                     Some(topics) => {
                         if !topics.contains(&topic_hash) || score(peer) < publish_threshold {
-                            debug!(
+                            trace!(
                                 "HEARTBEAT: Peer removed from fanout for topic: {:?}",
                                 topic_hash
                             );
@@ -2279,7 +2469,18 @@ where
         // shift the memcache
         self.mcache.shift();
 
-        debug!("Completed Heartbeat");
+        #[cfg(debug_assertions)]
+        for topic in modified_topics {
+            let validation_result = self.validate_mesh_slots_for_topic(&topic);
+            debug_assert!(
+                validation_result.is_ok(),
+                "metrics_event: validate_mesh_slots_for_topic({}) failed! Err({})",
+                topic,
+                validation_result.err().unwrap()
+            );
+        }
+
+        trace!("Completed Heartbeat");
     }
 
     /// Emits gossip - Send IHAVE messages to a random set of gossip peers. This is applied to mesh
@@ -2875,7 +3076,11 @@ where
                 // check the mesh for the topic
                 if let Some(mesh_peers) = self.mesh.get_mut(&topic) {
                     // check if the peer is in the mesh and remove it
-                    mesh_peers.remove(peer_id);
+                    if mesh_peers.contains(peer_id) {
+                        // increment churn_disconnected and vacate slot
+                        churn_slot!(self, topic, peer_id, SlotChurnMetric::ChurnDisconnected);
+                        mesh_peers.remove(peer_id);
+                    }
                 }
 
                 // remove from topic_peers
