@@ -36,6 +36,7 @@ use futures::StreamExt;
 use log::{debug, error, trace, warn};
 use prost::Message;
 use rand::{seq::SliceRandom, thread_rng};
+use ttl_cache::TtlCache;
 use wasm_timer::{Instant, Interval};
 
 use libp2p_core::{
@@ -275,8 +276,11 @@ pub struct Gossipsub<
     /// Map of Topic to MeshSlotData
     mesh_slot_data: HashMap<TopicHash, MeshSlotData>,
 
-    /// Map of Topics that have been left since the last call to slot_metrics_topics()
-    recently_left_topics: RefCell<HashSet<TopicHash>>,
+    /// Set of Topics that have been left since the last call to slot_metrics_topics()
+    recently_left_topics_set: RefCell<HashSet<TopicHash>>,
+
+    /// TTL cache of topics that were recently left
+    recently_left_topics_cache: RefCell<TtlCache<TopicHash, ()>>,
 
     /// Map of topics to list of peers that we publish to, but don't subscribe to.
     fanout: HashMap<TopicHash, BTreeSet<PeerId>>,
@@ -428,7 +432,8 @@ where
             blacklisted_peers: HashSet::new(),
             mesh: HashMap::new(),
             mesh_slot_data: HashMap::new(),
-            recently_left_topics: RefCell::new(HashSet::new()),
+            recently_left_topics_set: RefCell::new(HashSet::new()),
+            recently_left_topics_cache: RefCell::new(TtlCache::new(60)),
             fanout: HashMap::new(),
             fanout_last_pub: HashMap::new(),
             backoffs: BackoffStorage::new(
@@ -467,8 +472,8 @@ where
     }
 
     /// Lists the hashes of the topics we are currently subscribed to or have recently left since the last time this function was called.
-    pub fn slot_metrics_topics(&self) -> impl Iterator<Item = TopicHash> {
-        match self.recently_left_topics.try_borrow_mut() {
+    pub fn slot_metrics_topics_set(&self) -> impl Iterator<Item = TopicHash> {
+        match self.recently_left_topics_set.try_borrow_mut() {
             Ok(mut left_topics) => self
                 .mesh
                 .keys()
@@ -490,6 +495,38 @@ where
                     .into_iter()
             }
         }
+    }
+
+    /// use the topics cache
+    pub fn slot_metrics_topics_cache(&self) -> impl Iterator<Item = TopicHash> {
+        match self.recently_left_topics_cache.try_borrow_mut() {
+            Ok(mut left_topics) => self
+                .mesh
+                .keys()
+                // It's possible that it's been a long time since this function was called,
+                // in which case we might have resubscribed to topics we previously left
+                .chain(left_topics.iter().map(|(t,..)| t).filter(|t| !self.mesh.contains_key(t)))
+                .cloned()
+                .collect::<Vec<_>>()
+                .into_iter(),
+            Err(e) => {
+                error!(
+                    "slot_metric_topics(): Unable to borrow_mut recently_left_topics_cache! Err({:?})",
+                    e
+                );
+                self
+                    .mesh_slot_data
+                    .keys()
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .into_iter()
+            }
+        }
+    }
+
+    pub fn slot_metrics_topics_all(&self) -> impl Iterator<Item = &TopicHash> {
+        self.mesh_slot_data
+            .keys()
     }
 
     /// Lists all mesh peers for a certain topic hash.
@@ -1163,9 +1200,12 @@ where
             if let Some(slot_data) = self.mesh_slot_data.get_mut(topic_hash) {
                 slot_data.churn_all_slots(SlotChurnMetric::ChurnLeave);
             }
-            self.recently_left_topics
+            self.recently_left_topics_set
                 .get_mut()
                 .insert(topic_hash.clone());
+            self.recently_left_topics_cache
+                .get_mut()
+                .insert(topic_hash.clone(), (), Duration::from_secs(60));
         }
         debug!("Completed LEAVE for topic: {:?}", topic_hash);
     }
