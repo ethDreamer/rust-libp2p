@@ -88,10 +88,12 @@ impl InternalMetrics {
     ) {
         match self.mesh_slot_data.get_mut(topic) {
             Some(slot_data) => slot_data.churn_slot(peer_id, churn_reason),
-            None => warn!(
+            None => {
+                warn!(
                 "metrics_event[{}]: [slot --] increment {} peer {} FAILURE [retrieving slot_data]",
                 topic, <SlotChurnMetric as Into<&'static str>>::into(churn_reason), peer_id,
             )
+            }
         }
     }
 
