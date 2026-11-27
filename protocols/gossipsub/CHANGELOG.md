@@ -1,3 +1,7 @@
+## Unreleased
+
+- Add an optional complete publish payload observer for decoder-delivered copies and successful per-peer outbound queue handoffs.
+
 ## 0.51.0
 - Act on received IDONTWANT control messages in the `ConnectionHandler`, on the connection's own
   task, instead of in the behaviour.
