@@ -358,3 +358,51 @@ fn payload_observer_uses_transformed_bytes_even_when_transform_rejects() {
         1
     );
 }
+
+#[cfg(feature = "partial-messages")]
+#[test]
+fn partial_observer_preserves_fields_and_counts_only_admission() {
+    let (gs, complete) = observed();
+    let captures = Arc::new(Mutex::new(Vec::new()));
+    let sink = captures.clone();
+    let mut gs = gs.with_partial_payload_observer(move |d, topic, body, metadata| {
+        sink.lock()
+            .unwrap()
+            .push((d, topic.clone(), body, metadata));
+    });
+    let (peer, _) = add_peer(&mut gs, &[], false, false);
+    let rpc = |body, metadata| {
+        RpcOut::PartialMessage(crate::partial_messages::PartialMessage {
+            group_id: vec![1],
+            topic_hash: TopicHash::from_raw("partial"),
+            body,
+            metadata,
+        })
+    };
+    assert!(!gs.send_message(PeerId::random(), rpc(Some(vec![1]), None)));
+    assert!(captures.lock().unwrap().is_empty());
+    for (body, metadata) in [
+        (Some(vec![7; 50]), Some(vec![1])),
+        (None, Some(vec![])),
+        (Some(vec![]), None),
+    ] {
+        let proto = rpc(body.clone(), metadata.clone()).into_protobuf();
+        let msg = rpc(body, metadata);
+        assert!(gs.send_message(peer, msg));
+        let mut bytes = BytesMut::new();
+        codec().encode(proto, &mut bytes).unwrap();
+        receive(&mut gs, peer, &mut bytes);
+    }
+    let rows = captures.lock().unwrap();
+    assert_eq!(rows.len(), 6);
+    assert_eq!((rows[0].2, rows[0].3), (Some(50), Some(1)));
+    assert_eq!((rows[2].2, rows[2].3), (None, Some(0)));
+    assert_eq!((rows[3].2, rows[3].3), (None, Some(0)));
+    assert!(complete.lock().unwrap().is_empty());
+    drop(rows);
+    // Fill actual queue: a rejected partial must not appear as an accepted handoff.
+    while gs.send_message(peer, rpc(Some(vec![2]), None)) {}
+    let before = captures.lock().unwrap().len();
+    assert!(!gs.send_message(peer, rpc(Some(vec![2]), None)));
+    assert_eq!(captures.lock().unwrap().len(), before);
+}
