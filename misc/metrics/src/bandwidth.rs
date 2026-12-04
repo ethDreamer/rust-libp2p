@@ -1,7 +1,9 @@
 use std::{
+    collections::HashMap,
     convert::TryFrom as _,
     io,
     pin::Pin,
+    sync::{Arc, Mutex},
     task::{Context, Poll},
 };
 
@@ -31,21 +33,92 @@ pub struct Transport<T> {
     #[pin]
     transport: T,
     metrics: Family<Labels, Counter>,
+    stream_bytes: Option<StreamByteCounters>,
 }
 
 impl<T> Transport<T> {
     pub fn new(transport: T, registry: &mut Registry) -> Self {
         let metrics = Family::<Labels, Counter>::default();
-        registry
-            .sub_registry_with_prefix("libp2p")
-            .register_with_unit(
-                "bandwidth",
-                "Bandwidth usage by direction and transport protocols",
-                Unit::Bytes,
-                metrics.clone(),
-            );
+        register_family(registry, &metrics);
+        Self {
+            transport,
+            metrics,
+            stream_bytes: None,
+        }
+    }
 
-        Transport { transport, metrics }
+    /// Instrument this transport with shared, readable stream byte counters.
+    /// A registry can optionally expose the same counters in the standard Prometheus family.
+    pub fn with_stream_byte_counters(
+        transport: T,
+        stream_bytes: StreamByteCounters,
+        registry: Option<&mut Registry>,
+    ) -> Self {
+        let metrics = stream_bytes.metrics.clone();
+        if let Some(registry) = registry {
+            register_family(registry, &metrics);
+        }
+        Self {
+            transport,
+            metrics,
+            stream_bytes: Some(stream_bytes),
+        }
+    }
+}
+
+fn register_family(registry: &mut Registry, metrics: &Family<Labels, Counter>) {
+    registry
+        .sub_registry_with_prefix("libp2p")
+        .register_with_unit(
+            "bandwidth",
+            "Bandwidth usage by direction and transport protocols",
+            Unit::Bytes,
+            metrics.clone(),
+        );
+}
+
+/// Read cumulative plaintext stream bytes from the same counters used for Prometheus.
+///
+/// The first use of each address protocol stack retains its existing counter handles.
+/// Synchronization occurs at connection setup and while taking a snapshot. Stream I/O
+/// uses the counter handles directly.
+#[derive(Clone, Debug, Default)]
+pub struct StreamByteCounters {
+    metrics: Family<Labels, Counter>,
+    stacks: Arc<Mutex<HashMap<String, ConnectionMetrics>>>,
+}
+
+/// A snapshot of the cumulative byte counts across all instrumented address stacks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StreamByteTotals {
+    /// Bytes returned by local reads.
+    pub received: u64,
+    /// Bytes accepted by local writes.
+    pub transmitted: u64,
+}
+
+impl StreamByteCounters {
+    /// Read local RX and TX totals. The two directions are sampled independently.
+    pub fn totals(&self) -> StreamByteTotals {
+        let stacks = self.stacks.lock().unwrap_or_else(|err| err.into_inner());
+        stacks
+            .values()
+            .fold(StreamByteTotals::default(), |totals, stack| {
+                StreamByteTotals {
+                    received: totals.received.saturating_add(stack.inbound.get()),
+                    transmitted: totals.transmitted.saturating_add(stack.outbound.get()),
+                }
+            })
+    }
+
+    fn connection_metrics(&self, protocols: String) -> ConnectionMetrics {
+        let mut stacks = self.stacks.lock().unwrap_or_else(|err| err.into_inner());
+        if let Some(metrics) = stacks.get(&protocols) {
+            return metrics.clone();
+        }
+        let metrics = ConnectionMetrics::from_family(&self.metrics, protocols.clone());
+        stacks.insert(protocols, metrics.clone());
+        metrics
     }
 }
 
@@ -91,7 +164,8 @@ where
         addr: Multiaddr,
         dial_opts: DialOpts,
     ) -> Result<Self::Dial, TransportError<Self::Error>> {
-        let metrics = ConnectionMetrics::from_family_and_addr(&self.metrics, &addr);
+        let metrics =
+            ConnectionMetrics::for_address(&self.metrics, self.stream_bytes.as_ref(), &addr);
         Ok(self
             .transport
             .dial(addr.clone(), dial_opts)?
@@ -112,8 +186,11 @@ where
                 local_addr,
                 send_back_addr,
             }) => {
-                let metrics =
-                    ConnectionMetrics::from_family_and_addr(this.metrics, &send_back_addr);
+                let metrics = ConnectionMetrics::for_address(
+                    this.metrics,
+                    this.stream_bytes.as_ref(),
+                    &send_back_addr,
+                );
                 Poll::Ready(TransportEvent::Incoming {
                     listener_id,
                     upgrade: upgrade.map_ok(Box::new(|(peer_id, stream_muxer)| {
@@ -139,25 +216,27 @@ struct ConnectionMetrics {
 }
 
 impl ConnectionMetrics {
-    fn from_family_and_addr(family: &Family<Labels, Counter>, protocols: &Multiaddr) -> Self {
-        let protocols = protocol_stack::as_string(protocols);
+    fn for_address(
+        family: &Family<Labels, Counter>,
+        stream_bytes: Option<&StreamByteCounters>,
+        address: &Multiaddr,
+    ) -> Self {
+        let protocols = protocol_stack::as_string(address);
+        match stream_bytes {
+            Some(stream_bytes) => stream_bytes.connection_metrics(protocols),
+            None => Self::from_family(family, protocols),
+        }
+    }
 
-        // Additional scope to make sure to drop the lock guard from `get_or_create`.
-        let outbound = {
-            let m = family.get_or_create(&Labels {
-                protocols: protocols.clone(),
-                direction: Direction::Outbound,
-            });
-            m.clone()
-        };
-        // Additional scope to make sure to drop the lock guard from `get_or_create`.
-        let inbound = {
-            let m = family.get_or_create(&Labels {
-                protocols,
-                direction: Direction::Inbound,
-            });
-            m.clone()
-        };
+    fn from_family(family: &Family<Labels, Counter>, protocols: String) -> Self {
+        let outbound = family.get_or_create_owned(&Labels {
+            protocols: protocols.clone(),
+            direction: Direction::Outbound,
+        });
+        let inbound = family.get_or_create_owned(&Labels {
+            protocols,
+            direction: Direction::Inbound,
+        });
         ConnectionMetrics { outbound, inbound }
     }
 }
@@ -297,5 +376,44 @@ impl<SMInner: AsyncWrite> AsyncWrite for InstrumentedStream<SMInner> {
     fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.project();
         this.inner.poll_close(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use prometheus_client::encoding::text::encode;
+
+    #[test]
+    fn stream_byte_totals_share_the_prometheus_counters() {
+        let counters = StreamByteCounters::default();
+        let mut registry = Registry::default();
+        let _transport =
+            Transport::with_stream_byte_counters((), counters.clone(), Some(&mut registry));
+        assert_eq!(counters.totals(), StreamByteTotals::default());
+
+        let tcp = counters.connection_metrics("ip4-tcp".into());
+        let same_stack = counters.connection_metrics("ip4-tcp".into());
+        let quic = counters.connection_metrics("ip4-udp-quic-v1".into());
+        tcp.inbound.inc_by(3);
+        same_stack.inbound.inc_by(5);
+        quic.outbound.inc_by(7);
+        drop((tcp, same_stack, quic));
+
+        assert_eq!(
+            counters.totals(),
+            StreamByteTotals {
+                received: 8,
+                transmitted: 7
+            }
+        );
+        let mut exposition = String::new();
+        encode(&mut exposition, &registry).unwrap();
+        assert!(exposition.contains(
+            "libp2p_bandwidth_bytes_total{protocols=\"ip4-tcp\",direction=\"Inbound\"} 8"
+        ));
+        assert!(exposition.contains(
+            "libp2p_bandwidth_bytes_total{protocols=\"ip4-udp-quic-v1\",direction=\"Outbound\"} 7"
+        ));
     }
 }
