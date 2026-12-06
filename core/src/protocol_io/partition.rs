@@ -188,25 +188,26 @@ impl PartitionFrame {
         }
     }
 
-    pub(super) fn accept(
+    pub(super) fn runs_for_prefix(
         &mut self,
         mut bytes: usize,
-        mut record: impl FnMut(usize, PartitionLabel),
-    ) {
-        while bytes != 0 {
+    ) -> impl Iterator<Item = (PartitionLabel, usize)> + '_ {
+        std::iter::from_fn(move || {
+            if bytes == 0 {
+                return None;
+            }
             let Some(&(length, label)) = self.runs.get(self.run) else {
-                record(bytes, PartitionLabel::CaptureLoss);
-                return;
+                return Some((PartitionLabel::CaptureLoss, std::mem::take(&mut bytes)));
             };
             let accepted = bytes.min(length.saturating_sub(self.spent));
-            record(accepted, label);
             bytes -= accepted;
             self.spent += accepted;
             if self.spent == length {
                 self.run += 1;
                 self.spent = 0;
             }
-        }
+            Some((label, accepted))
+        })
     }
 }
 
@@ -255,10 +256,10 @@ impl ReceiveCapture {
     pub(super) fn abandon(&self) {
         let bytes = self.0.pending.swap(0, Relaxed);
         if bytes != 0 {
-            self.0.observer.0.partitioned(
+            self.0.observer.0.partitioned_io(
                 Direction::Receive,
-                PartitionLabel::UnclassifiedIo,
-                bytes,
+                0,
+                &mut std::iter::once((PartitionLabel::UnclassifiedIo, bytes)),
             );
         }
     }
@@ -274,11 +275,11 @@ pub struct ReceivedFrame {
 impl ReceivedFrame {
     /// Settle the classified frame.
     pub fn settle(mut self, frame: &mut PartitionFrame) {
-        frame.accept(self.length, |bytes, label| {
-            self.observer
-                .0
-                .partitioned(Direction::Receive, label, bytes);
-        });
+        self.observer.0.partitioned_io(
+            Direction::Receive,
+            0,
+            &mut frame.runs_for_prefix(self.length),
+        );
         self.length = 0;
     }
 
@@ -289,9 +290,11 @@ impl ReceivedFrame {
 
     fn record(&mut self, label: PartitionLabel) {
         if self.length != 0 {
-            self.observer
-                .0
-                .partitioned(Direction::Receive, label, self.length);
+            self.observer.0.partitioned_io(
+                Direction::Receive,
+                0,
+                &mut std::iter::once((label, self.length)),
+            );
             self.length = 0;
         }
     }

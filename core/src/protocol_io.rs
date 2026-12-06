@@ -106,6 +106,23 @@ pub trait Observe: Send + Sync + 'static {
         PartitionLabel::UncoveredTopic
     }
 
+    /// Measure a classified accepted write or a receive settlement as one update.
+    /// A receive settlement has an accepted count of zero because its read was already reported.
+    /// Consumers should exhaust these runs during this call.
+    fn partitioned_io(
+        &self,
+        direction: Direction,
+        accepted: usize,
+        runs: &mut dyn Iterator<Item = (PartitionLabel, usize)>,
+    ) {
+        if accepted != 0 {
+            self.transmitted(accepted);
+        }
+        for (label, bytes) in runs {
+            self.partitioned(direction, label, bytes);
+        }
+    }
+
     /// Add settled bytes to one disjoint topic category or remainder.
     fn partitioned(&self, _direction: Direction, _label: PartitionLabel, _bytes: usize) {}
 }
@@ -295,19 +312,22 @@ impl<T> ProtocolStream<T> {
             return;
         }
         if let Some(state) = &mut self.capture {
-            state.observer.0.transmitted(bytes);
             if state.transmit_partition {
-                let record = |bytes, label| {
-                    state
-                        .observer
-                        .0
-                        .partitioned(Direction::Transmit, label, bytes);
-                };
                 if let Some(frame) = &mut state.partition_frame {
-                    frame.accept(bytes, record);
+                    state.observer.0.partitioned_io(
+                        Direction::Transmit,
+                        bytes,
+                        &mut frame.runs_for_prefix(bytes),
+                    );
                 } else {
-                    record(bytes, PartitionLabel::CaptureLoss);
+                    state.observer.0.partitioned_io(
+                        Direction::Transmit,
+                        bytes,
+                        &mut std::iter::once((PartitionLabel::CaptureLoss, bytes)),
+                    );
                 }
+            } else {
+                state.observer.0.transmitted(bytes);
             }
             if let Some(frame) = &mut state.frame {
                 frame.accept(state.observer.0.as_ref(), bytes);
