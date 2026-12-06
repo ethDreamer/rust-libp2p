@@ -345,11 +345,13 @@ impl Entry {
 
     fn supports(self, field: WireField<'_>) -> bool {
         match self {
-            Self::Sub => match (field.tag, field.wire_type) {
-                (1, Varint) | (2, LengthDelimited) => true,
-                (3 | 4, Varint) => cfg!(feature = "partial-messages"),
-                _ => false,
-            },
+            Self::Sub => {
+                matches!(
+                    (field.tag, field.wire_type),
+                    (1, Varint) | (2, LengthDelimited)
+                ) || (cfg!(feature = "partial-messages")
+                    && matches!((field.tag, field.wire_type), (3 | 4, Varint)))
+            }
             Self::Publish => (1..=6).contains(&field.tag) && field.wire_type == LengthDelimited,
             Self::Partial => (1..=4).contains(&field.tag) && field.wire_type == LengthDelimited,
             Self::IHave => matches!(field.tag, 1 | 2) && field.wire_type == LengthDelimited,
@@ -610,12 +612,11 @@ impl ReferenceTopic {
     pub(crate) fn observe(&mut self, source: IHaveTopic, topic: &TopicHash) {
         if source == IHaveTopic::CaptureLoss {
             *self = Self::CaptureLoss;
-        } else if source != IHaveTopic::Known
-            || matches!(self, Self::Known(previous) if previous != topic)
+        } else if !matches!(self, Self::CaptureLoss)
+            && (source != IHaveTopic::Known
+                || matches!(self, Self::Known(previous) if previous != topic))
         {
-            if !matches!(self, Self::CaptureLoss) {
-                *self = Self::Unresolved;
-            }
+            *self = Self::Unresolved;
         }
     }
 
