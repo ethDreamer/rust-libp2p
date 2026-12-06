@@ -808,3 +808,74 @@ fn test_iwant_penalties() {
     assert_eq!(single_penalized, 80);
     assert_eq!(double_penalized, 0);
 }
+
+#[test]
+fn iwant_partition_evidence_follows_native_shuffle_and_truncation() {
+    use libp2p_core::protocol_io::{Owner, PartitionLabel};
+    use std::task::{Context, Poll};
+
+    let config = ConfigBuilder::default()
+        .max_control_messages_sent(4)
+        .build()
+        .unwrap();
+    let (mut gs, _, _, topics) = DefaultBehaviourTestBuilder::default()
+        .peer_no(config.mesh_n_high())
+        .topics(vec!["a".into(), "b".into()])
+        .to_subscribe(false)
+        .gs_config(config)
+        .create_network();
+    gs.transmit_partition = true;
+    let (peer, mut queue) = add_peer(&mut gs, &topics, false, false);
+    let ids_a: Vec<_> = (1..=3).map(|i| MessageId::new(&[i])).collect();
+    let ids_b: Vec<_> = (4..=6).map(|i| MessageId::new(&[i])).collect();
+    gs.handle_ihave(
+        &peer,
+        vec![
+            (topics[0].clone(), ids_a.clone()),
+            (topics[1].clone(), ids_b),
+        ],
+    );
+
+    let mut context = Context::from_waker(futures::task::noop_waker_ref());
+    let mut requests = 0;
+    while let Poll::Ready(queued) = queue.poll_pop(&mut context) {
+        if let RpcOut::IWant(IWant { message_ids }) = queued.message {
+            requests += 1;
+            assert_eq!(message_ids.len(), 4);
+            let references = queued.references.unwrap();
+            let mut lookup = references.lookup();
+            for id in message_ids {
+                let topic = if ids_a.contains(&id) {
+                    &topics[0]
+                } else {
+                    &topics[1]
+                };
+                assert_eq!(lookup(&id.0), Owner::Topic(topic.as_str().as_bytes()));
+            }
+        }
+    }
+    assert_eq!(requests, 1);
+
+    let (peer, mut queue) = add_peer(&mut gs, &topics, false, false);
+    let id = MessageId::new(&[7]);
+    gs.handle_ihave(
+        &peer,
+        vec![
+            (topics[0].clone(), vec![id.clone()]),
+            (topics[1].clone(), vec![id.clone()]),
+        ],
+    );
+    let mut requests = 0;
+    while let Poll::Ready(queued) = queue.poll_pop(&mut context) {
+        if let RpcOut::IWant(IWant { message_ids }) = queued.message {
+            requests += 1;
+            assert_eq!(message_ids, [id.clone()]);
+            let references = queued.references.unwrap();
+            assert_eq!(
+                references.lookup()(&id.0),
+                Owner::Remainder(PartitionLabel::UnresolvedTopic)
+            );
+        }
+    }
+    assert_eq!(requests, 1);
+}

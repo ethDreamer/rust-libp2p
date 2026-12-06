@@ -1481,7 +1481,10 @@ where
                         if existing.as_ref() != Some(&topic) {
                             *existing = None;
                         }
-                    } else if entries.len() == MAX_REQUEST_IDS || topic.as_str().len() > 96 {
+                    } else if entries.len() == MAX_REQUEST_IDS
+                        || id.0.len() > 48
+                        || topic.as_str().len() > 96
+                    {
                         provenance = None;
                     } else {
                         entries.insert(id.clone(), Some(topic.clone()));
@@ -3714,11 +3717,10 @@ where
                 partition,
             } => {
                 if let Some(partition) = partition {
-                    let now = Instant::now();
-                    partition.settle(|id| {
+                    partition.settle(|id, observed_at| {
                         self.receive_topics.as_ref().map_or(
                             Owner::Remainder(PartitionLabel::UnresolvedTopic),
-                            |evidence| evidence.resolve(id, now),
+                            |evidence| evidence.resolve(id, observed_at),
                         )
                     });
                 }

@@ -16,7 +16,7 @@ use prost_codec::WireField;
 const MAX_ACTIONS: usize = 8_192;
 const MAX_EVIDENCE_BYTES: usize = 32_768;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 enum Span {
     Topic(Range<usize>),
     Remainder(PartitionLabel),
@@ -47,6 +47,7 @@ pub struct PendingPartition {
     receipt: ReceivedFrame,
     observer: Observer,
     length: usize,
+    observed_at: Instant,
     actions: Vec<Action>,
     evidence: Vec<u8>,
 }
@@ -60,7 +61,14 @@ impl PendingPartition {
     ) -> Option<Self> {
         let mut compact = || -> Option<Vec<u8>> {
             let mut evidence = Vec::new();
+            let mut last: Option<(Range<usize>, Range<usize>)> = None;
             for range in actions.iter_mut().filter_map(Action::evidence) {
+                if let Some((source, compact)) = &last
+                    && *range == *source
+                {
+                    *range = compact.clone();
+                    continue;
+                }
                 let bytes = frame.get(range.clone())?;
                 let start = evidence.len();
                 let end = start.checked_add(bytes.len())?;
@@ -68,7 +76,9 @@ impl PendingPartition {
                     return None;
                 }
                 evidence.extend_from_slice(bytes);
-                *range = start..end;
+                let compact = start..end;
+                last = Some((range.clone(), compact.clone()));
+                *range = compact;
             }
             Some(evidence)
         };
@@ -80,19 +90,20 @@ impl PendingPartition {
             receipt,
             observer: observer.clone(),
             length: frame.len(),
+            observed_at: Instant::now(),
             actions,
             evidence,
         })
     }
 
-    pub(crate) fn settle<'a>(self, lookup: impl FnMut(&[u8]) -> Owner<'a>) {
+    pub(crate) fn settle<'a>(self, mut lookup: impl FnMut(&[u8], Instant) -> Owner<'a>) {
         let mut frame = PartitionFrame::default();
         let classified = classify(
             &self.observer,
             &self.evidence,
             &self.actions,
             &mut frame,
-            lookup,
+            |id| lookup(id, self.observed_at),
         );
         frame.finish(self.length, classified.is_some());
         self.receipt.settle(&mut frame);
@@ -103,12 +114,14 @@ impl PendingPartition {
 pub(super) struct Layout {
     actions: Vec<Action>,
     references: bool,
+    walk_steps: usize,
 }
 
 impl Layout {
     pub(super) fn parse(&mut self, frame: &[u8], prefix: usize) -> Option<()> {
         self.actions.clear();
         self.references = false;
+        self.walk_steps = 0;
         let mut body = frame.get(prefix..)?;
         self.append(Action::Open(prefix))?;
         while !body.is_empty() {
@@ -169,8 +182,17 @@ impl Layout {
     }
 
     fn append(&mut self, action: Action) -> Option<()> {
-        if self.actions.len() == MAX_ACTIONS {
+        self.walk_steps += 1;
+        if self.walk_steps > MAX_ACTIONS {
             return None;
+        }
+        if let Action::Bytes(span, bytes) = &action
+            && let Some(Action::Unit(previous, length) | Action::Bytes(previous, length)) =
+                self.actions.last_mut()
+            && span == previous
+        {
+            *length = length.saturating_add(*bytes);
+            return Some(());
         }
         self.actions.push(action);
         Some(())
@@ -330,7 +352,10 @@ fn relative(frame: &[u8], value: &[u8]) -> Option<Range<usize>> {
 fn topic(mut body: &[u8], topic_tag: u32) -> Option<Option<&[u8]>> {
     let mut topic = None;
     let mut conflicting = false;
-    while !body.is_empty() {
+    for _ in 0..MAX_ACTIONS {
+        if body.is_empty() {
+            return Some(topic.filter(|value: &&[u8]| !value.is_empty() && !conflicting));
+        }
         let field = WireField::read(&mut body)?;
         if field.tag == topic_tag
             && let Some(value) = field.value
@@ -339,7 +364,7 @@ fn topic(mut body: &[u8], topic_tag: u32) -> Option<Option<&[u8]>> {
             topic = Some(value);
         }
     }
-    Some(topic.filter(|value| !value.is_empty() && !conflicting))
+    None
 }
 
 fn classify<'wire, 'lookup: 'wire>(
@@ -399,7 +424,8 @@ fn unresolved<'a>() -> Owner<'a> {
 }
 
 fn live(seen: Instant, now: Instant) -> bool {
-    now.saturating_duration_since(seen) < MAX_REFERENCE_AGE
+    now.checked_duration_since(seen)
+        .is_some_and(|age| age < MAX_REFERENCE_AGE)
 }
 
 /// Native local ID plus topic from the client's existing ID computation, never from peer claims.
@@ -494,5 +520,264 @@ impl ReferenceTopics {
             index += 1;
             result
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        ValidationMode,
+        handler::HandlerEvent,
+        protocol::{GOSSIPSUB_1_3_0_PROTOCOL, ProtocolConfig},
+    };
+    use PartitionLabel::{
+        CaptureLoss, ProtocolControl, SharedFraming, Topic, UnclassifiedIo, UnknownField,
+        UnresolvedTopic,
+    };
+    use futures::{
+        StreamExt,
+        io::{AsyncWriteExt, Cursor},
+    };
+    use libp2p_core::protocol_io::{
+        Direction, ObjectBytes, ObjectKey, ObjectPath, Observe, ProtocolStream,
+    };
+    use std::{
+        io::IoSlice,
+        sync::{Arc, Mutex},
+    };
+
+    type Points = (usize, usize, Vec<(Direction, PartitionLabel, usize)>);
+
+    #[derive(Default)]
+    struct Counts(Mutex<Points>);
+
+    impl Observe for Counts {
+        fn received(&self, bytes: usize) {
+            self.0.lock().unwrap().0 += bytes;
+        }
+        fn transmitted(&self, bytes: usize) {
+            self.0.lock().unwrap().1 += bytes;
+        }
+        fn observes_object(&self, _: ObjectPath, _: &[u8]) -> bool {
+            false
+        }
+        fn transmitted_object(&self, _: &ObjectKey, _: ObjectBytes) {}
+        fn unresolved_object(&self, _: usize) {}
+        fn observes_partition(&self, _: Direction) -> bool {
+            true
+        }
+        fn topic_category(&self, topic: &[u8]) -> PartitionLabel {
+            match topic {
+                b"agg" | b"two" => Topic(0),
+                b"ptc" => Topic(1),
+                _ => PartitionLabel::UncoveredTopic,
+            }
+        }
+        fn partitioned(&self, direction: Direction, label: PartitionLabel, bytes: usize) {
+            self.0.lock().unwrap().2.push((direction, label, bytes));
+        }
+    }
+
+    impl Counts {
+        fn bytes(&self, label: PartitionLabel) -> usize {
+            self.0
+                .lock()
+                .unwrap()
+                .2
+                .iter()
+                .filter_map(|(_, found, count)| (*found == label).then_some(*count))
+                .sum()
+        }
+
+        fn settled(&self) -> usize {
+            self.0
+                .lock()
+                .unwrap()
+                .2
+                .iter()
+                .map(|(_, _, count)| count)
+                .sum()
+        }
+    }
+
+    // Original mixed-topic and topic-plus-protocol-control frames in registry 0.13.0
+    // tests/fixtures/bandwidth/protocol.json, including the unsupported top-level field.
+    const MIXED: &[u8] = b"\x27\x12\x08\x12\x01A\x22\x03agg\x12\x08\x12\x01P\x22\x03ptc\x0a\x07\x08\x01\x12\x03ptc\x1a\x05\x12\x03\x0a\x01X\x72\x01Q";
+    #[cfg(feature = "partial-messages")]
+    const PROTOCOL_MIX: &[u8] = b"\x10\x12\x08\x12\x01A\x22\x03agg\x1a\x04\x32\x02\x50\x01";
+
+    fn setup() -> (Arc<Counts>, Observer) {
+        let counts = Arc::new(Counts::default());
+        let observer = Observer(counts.clone());
+        (counts, observer)
+    }
+
+    #[test]
+    fn published_mixed_frame_matches_every_scalar_and_vectored_prefix() {
+        futures::executor::block_on(async {
+            let mut expected = vec![SharedFraming];
+            expected.extend([Topic(0); 10]);
+            expected.extend([Topic(1); 19]);
+            expected.extend([UnresolvedTopic; 7]);
+            expected.extend([UnknownField; 3]);
+            for cut in 0..=MIXED.len() {
+                let (counts, observer) = setup();
+                let mut stream =
+                    ProtocolStream::new(Cursor::new(Vec::new()), Some(observer.clone()));
+                let mut frame = PartitionFrame::default();
+                Layout::default().transmit(&observer, MIXED, &mut frame, |_| unresolved());
+                stream.arm_partition(Some(frame));
+                let scalar = cut.min(1);
+                stream.write_all(&MIXED[..scalar]).await.unwrap();
+                let written = stream
+                    .write_vectored(&[IoSlice::new(&MIXED[scalar..cut])])
+                    .await
+                    .unwrap();
+                assert_eq!(written + scalar, cut);
+                let data = counts.0.lock().unwrap();
+                assert_eq!(data.1, cut);
+                let observed: Vec<_> = data
+                    .2
+                    .iter()
+                    .flat_map(|(_, label, bytes)| std::iter::repeat_n(*label, *bytes))
+                    .collect();
+                assert_eq!(observed, expected[..cut]);
+            }
+        });
+    }
+
+    #[test]
+    #[cfg(feature = "partial-messages")]
+    fn published_topic_plus_protocol_control_preserves_both_shared_headers() {
+        futures::executor::block_on(async {
+            let (counts, observer) = setup();
+            let mut stream = ProtocolStream::new(Cursor::new(Vec::new()), Some(observer.clone()));
+            let mut frame = PartitionFrame::default();
+            Layout::default().transmit(&observer, PROTOCOL_MIX, &mut frame, |_| unresolved());
+            stream.arm_partition(Some(frame));
+            stream.write_all(PROTOCOL_MIX).await.unwrap();
+            assert_eq!(counts.bytes(SharedFraming), 3);
+            assert_eq!(counts.bytes(Topic(0)), 10);
+            assert_eq!(counts.bytes(ProtocolControl), 4);
+        });
+    }
+
+    #[test]
+    fn same_category_still_uses_full_topic_identity_and_keeps_duplicate_fields() {
+        futures::executor::block_on(async {
+            let (counts, observer) = setup();
+            // Distinct full topics in one category, followed by two duplicate singular topic
+            // fields with a non-minimal length width and an unsupported inner field.
+            let mixed = b"\x0e\x0a\x05\x12\x03agg\x0a\x05\x12\x03two";
+            let duplicate = b"\x10\x0a\x0e\x12\x83\x00agg\x12\x03agg\x38\x81\x00";
+            let mut stream = ProtocolStream::new(Cursor::new(Vec::new()), Some(observer.clone()));
+            for bytes in [mixed.as_slice(), duplicate.as_slice()] {
+                let mut frame = stream.reclaim_partition().unwrap_or_default();
+                Layout::default().transmit(&observer, bytes, &mut frame, |_| unresolved());
+                stream.arm_partition(Some(frame));
+                stream.write_all(bytes).await.unwrap();
+            }
+            assert_eq!(counts.bytes(SharedFraming), 1);
+            assert_eq!(counts.bytes(Topic(0)), 14 + duplicate.len() - 3);
+            assert_eq!(counts.bytes(UnknownField), 3);
+        });
+    }
+
+    #[test]
+    fn read_ahead_reference_and_terminal_abandonment_settle_once() {
+        futures::executor::block_on(async {
+            let (counts, observer) = setup();
+            let config = ProtocolConfig {
+                io_observer: Some(observer),
+                validation_mode: ValidationMode::Anonymous,
+                ..Default::default()
+            };
+            let mut wire = MIXED.to_vec();
+            wire.extend_from_slice(&[0x81]); // Incomplete next frame varint.
+            let (mut stream, _) =
+                config.selected_stream(Cursor::new(wire), GOSSIPSUB_1_3_0_PROTOCOL);
+            let Some(Ok(HandlerEvent::Message {
+                partition: Some(partition),
+                ..
+            })) = stream.next().await
+            else {
+                panic!("mixed RPC must defer its ID-only reference");
+            };
+            assert_eq!(counts.0.lock().unwrap().0, MIXED.len() + 1);
+            assert_eq!(counts.settled(), 0);
+            partition.settle(|id, _| {
+                assert_eq!(id, b"X");
+                Owner::Topic(b"agg")
+            });
+            assert_eq!(counts.bytes(Topic(0)), 17);
+            assert_eq!(counts.bytes(Topic(1)), 19);
+            assert_eq!(counts.settled(), MIXED.len());
+            drop(stream);
+            assert_eq!(counts.bytes(UnclassifiedIo), 1);
+            assert_eq!(counts.settled(), MIXED.len() + 1);
+        });
+    }
+
+    #[test]
+    fn malformed_oversize_and_dropped_receipts_keep_only_actual_reads() {
+        futures::executor::block_on(async {
+            for wire in [
+                vec![3, 0x12, 1, 0x12], // Malformed inner publish.
+                vec![0x81, 0x80, 8, 0], // Over the maximum, with one read-ahead byte.
+            ] {
+                let (counts, observer) = setup();
+                let config = ProtocolConfig {
+                    io_observer: Some(observer),
+                    ..Default::default()
+                };
+                let actual = wire.len();
+                let (mut stream, _) =
+                    config.selected_stream(Cursor::new(wire), GOSSIPSUB_1_3_0_PROTOCOL);
+                assert!(stream.next().await.unwrap().is_err());
+                assert_eq!(counts.settled(), 0);
+                drop(stream);
+                assert_eq!(counts.bytes(UnclassifiedIo), actual);
+            }
+            let (counts, observer) = setup();
+            let config = ProtocolConfig {
+                io_observer: Some(observer),
+                validation_mode: ValidationMode::Anonymous,
+                ..Default::default()
+            };
+            let (mut stream, _) =
+                config.selected_stream(Cursor::new(MIXED.to_vec()), GOSSIPSUB_1_3_0_PROTOCOL);
+            let rpc = stream.next().await.unwrap().unwrap();
+            drop(stream);
+            assert_eq!(counts.settled(), 0);
+            drop(rpc);
+            assert_eq!(counts.bytes(UnclassifiedIo), MIXED.len());
+        });
+    }
+
+    #[test]
+    fn local_native_evidence_conflicts_expires_and_censors_overflow() {
+        let mut topics = ReceiveTopics::default();
+        let then = Instant::now();
+        let ago = then.checked_sub(MAX_REFERENCE_AGE).unwrap();
+        let id = MessageId::new(b"alice");
+        let agg = TopicHash::from_raw("agg");
+        let ptc = TopicHash::from_raw("ptc");
+        topics.record(&id, &agg, ago);
+        assert_eq!(topics.resolve(b"alice", then), unresolved());
+        topics.record(&id, &agg, then);
+        assert_eq!(topics.resolve(b"alice", then), Owner::Topic(b"agg"));
+        topics.record(&id, &ptc, then);
+        assert_eq!(topics.resolve(b"alice", then), unresolved());
+        assert_eq!(topics.resolve(b"unknown", then), unresolved());
+        for id in 0..MAX_CACHED_IDS {
+            topics.record(&MessageId::new(&id.to_le_bytes()), &ptc, then);
+        }
+        assert_eq!(topics.entries.len(), MAX_CACHED_IDS);
+        assert_eq!(
+            topics.resolve(b"unknown", then),
+            Owner::Remainder(CaptureLoss)
+        );
+        assert_eq!(topics.resolve(b"alice", then), unresolved());
     }
 }

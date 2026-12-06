@@ -226,6 +226,8 @@ fn multi_hop_propagation() {
 struct WireCounts {
     received: std::sync::atomic::AtomicUsize,
     transmitted: std::sync::atomic::AtomicUsize,
+    receive_partition: std::sync::atomic::AtomicUsize,
+    transmit_partition: std::sync::atomic::AtomicUsize,
     owned: std::sync::Mutex<Vec<(Vec<u8>, libp2p_core::protocol_io::ObjectBytes)>>,
 }
 
@@ -251,6 +253,23 @@ impl libp2p_core::protocol_io::Observe for WireCounts {
     ) {
         assert_eq!(key.topic(), b"accepted-prefix");
         self.owned.lock().unwrap().push((key.id().to_vec(), bytes));
+    }
+
+    fn observes_partition(&self, _: libp2p_core::protocol_io::Direction) -> bool {
+        true
+    }
+
+    fn partitioned(
+        &self,
+        direction: libp2p_core::protocol_io::Direction,
+        _: libp2p_core::protocol_io::PartitionLabel,
+        bytes: usize,
+    ) {
+        match direction {
+            libp2p_core::protocol_io::Direction::Receive => &self.receive_partition,
+            libp2p_core::protocol_io::Direction::Transmit => &self.transmit_partition,
+        }
+        .fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
     }
 
     fn unresolved_object(&self, _: usize) {
@@ -365,9 +384,20 @@ async fn selected_wire_accounting_preserves_fanout_and_native_message_id() {
                 counters[1].received.load(Relaxed) + counters[2].received.load(Relaxed)
             );
             assert!(counters[0].transmitted.load(Relaxed) >= total_owned);
+            assert_eq!(
+                counters[0].transmit_partition.load(Relaxed),
+                counters[0].transmitted.load(Relaxed)
+            );
+            for counter in &counters[1..] {
+                assert_eq!(
+                    counter.receive_partition.load(Relaxed),
+                    counter.received.load(Relaxed)
+                );
+            }
         } else {
             assert!(owned.is_empty());
             assert_eq!(counters[0].transmitted.load(Relaxed), 0);
+            assert_eq!(counters[0].transmit_partition.load(Relaxed), 0);
         }
     }
     assert_eq!(results[0], results[1]);

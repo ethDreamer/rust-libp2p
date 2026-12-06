@@ -19,7 +19,9 @@ use std::{
 use futures::StreamExt;
 use libp2p::{
     Multiaddr, Swarm, SwarmBuilder,
-    core::protocol_io::{ObjectBytes, ObjectKey, ObjectPath, Observe, Observer},
+    core::protocol_io::{
+        Direction, ObjectBytes, ObjectKey, ObjectPath, Observe, Observer, PartitionLabel,
+    },
     gossipsub, noise,
     swarm::SwarmEvent,
     tcp, yamux,
@@ -30,6 +32,9 @@ struct Counts {
     rx: AtomicUsize,
     tx: AtomicUsize,
     owned: AtomicUsize,
+    rx_settled: AtomicUsize,
+    tx_settled: AtomicUsize,
+    topic: AtomicUsize,
 }
 
 impl Observe for Counts {
@@ -45,6 +50,27 @@ impl Observe for Counts {
     fn transmitted_object(&self, _: &ObjectKey, bytes: ObjectBytes) {
         self.owned
             .fetch_add(bytes.data + bytes.control + bytes.framing, Relaxed);
+    }
+    fn observes_partition(&self, _: Direction) -> bool {
+        true
+    }
+    fn topic_category(&self, topic: &[u8]) -> PartitionLabel {
+        if topic == b"wire-smoke" {
+            PartitionLabel::Topic(0)
+        } else {
+            PartitionLabel::UncoveredTopic
+        }
+    }
+    fn partitioned(&self, direction: Direction, label: PartitionLabel, bytes: usize) {
+        let counter = match direction {
+            Direction::Receive => &self.rx_settled,
+            Direction::Transmit => &self.tx_settled,
+        };
+        counter.fetch_add(bytes, Relaxed);
+        assert_ne!(label, PartitionLabel::CaptureLoss);
+        if label == PartitionLabel::Topic(0) {
+            self.topic.fetch_add(bytes, Relaxed);
+        }
     }
     fn unresolved_object(&self, _: usize) {
         panic!("single publish has one established owner");
@@ -130,6 +156,9 @@ async fn selected_meshsub_prefixes_match_on_tcp_and_quic() {
 
         let totals = (source_counts.tx.load(Relaxed), sink_counts.rx.load(Relaxed));
         assert_eq!(totals.0, totals.1, "{address}");
+        assert_eq!(source_counts.tx_settled.load(Relaxed), totals.0);
+        assert_eq!(sink_counts.rx_settled.load(Relaxed), totals.1);
+        assert!(source_counts.topic.load(Relaxed) > data.len());
         assert!(source_counts.owned.load(Relaxed) > data.len());
         assert!(source_counts.owned.load(Relaxed) <= totals.0);
     }

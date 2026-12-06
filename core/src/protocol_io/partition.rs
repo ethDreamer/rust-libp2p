@@ -164,7 +164,7 @@ impl PartitionFrame {
         if index == MAX_RUNS || bytes == 0 {
             return None;
         }
-        self.length += bytes;
+        self.length = self.length.checked_add(bytes)?;
         self.runs.push((bytes, PartitionLabel::CaptureLoss));
         Some(index)
     }
