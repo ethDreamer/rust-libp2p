@@ -141,7 +141,11 @@ impl Config {
         self.protocol.clone()
     }
 
-    /// Observe positive selected MeshSub I/O and opt-in native outbound frame bytes.
+    pub(crate) fn protocol_io_observer(&self) -> Option<&libp2p_core::protocol_io::Observer> {
+        self.protocol.io_observer.as_ref()
+    }
+
+    /// Observe selected MeshSub I/O, with optional native object and partition accounting.
     pub fn set_protocol_io_observer(&mut self, observer: libp2p_core::protocol_io::Observer) {
         self.protocol.io_observer = Some(observer);
     }

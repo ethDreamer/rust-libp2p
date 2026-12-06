@@ -26,7 +26,10 @@ use bytes::BytesMut;
 use futures::prelude::*;
 use libp2p_core::{
     InboundUpgrade, OutboundUpgrade, UpgradeInfo,
-    protocol_io::{FrameCapture, FrameOwner, ObjectFrame, Observer, ProtocolStream},
+    protocol_io::{
+        Direction, FrameCapture, FrameOwner, ObjectFrame, Observer, PartitionFrame, ProtocolStream,
+        ReceiveCapture,
+    },
 };
 use libp2p_identity::{PeerId, PublicKey};
 use libp2p_swarm::StreamProtocol;
@@ -46,6 +49,9 @@ use crate::{
         Prune, RawMessage, RpcIn, Subscription, SubscriptionAction, SubscriptionOpts,
     },
 };
+
+pub(crate) mod partition;
+use partition::{Layout, ReferenceTopics};
 
 pub(crate) const SIGNING_PREFIX: &[u8] = b"libp2p-pubsub:";
 
@@ -172,10 +178,26 @@ impl ProtocolConfig {
         if observer.is_some() {
             codec.capture = Some(Box::default());
         }
-        (
-            Framed::new(ProtocolStream::new(socket, observer), codec),
-            protocol_id.kind,
-        )
+        let stream = ProtocolStream::new(socket, observer.clone());
+        if let Some(observer) = observer {
+            if let Some(receive) = stream.receive_capture() {
+                codec.receive = Some(Box::new(ReadPartition {
+                    receive,
+                    observer: observer.clone(),
+                    layout: Layout::default(),
+                    scratch: PartitionFrame::default(),
+                }));
+            }
+            if observer.0.observes_partition(Direction::Transmit) {
+                codec.transmit = Some(Box::new(WritePartition {
+                    observer,
+                    layout: Layout::default(),
+                    scratch: None,
+                    references: None,
+                }));
+            }
+        }
+        (Framed::new(stream, codec), protocol_id.kind)
     }
 }
 
@@ -215,6 +237,8 @@ pub struct GossipsubCodec {
     /// The codec to handle common encoding/decoding of protobuf messages
     codec: prost_codec::Codec<proto::Rpc>,
     capture: Option<Box<FrameCapture>>,
+    receive: Option<Box<ReadPartition>>,
+    transmit: Option<Box<WritePartition>>,
     /// Maximum transmit sizes per topic, with a default if not specified.
     max_transmit_sizes: HashMap<TopicHash, usize>,
     /// The max number of publish messages to decode in a single RPC.
@@ -224,6 +248,20 @@ pub struct GossipsubCodec {
     max_control_message_size: usize,
     /// The max number of control messages per type to accept in a single RPC.
     max_control_messages: usize,
+}
+
+struct ReadPartition {
+    receive: ReceiveCapture,
+    observer: Observer,
+    layout: Layout,
+    scratch: PartitionFrame,
+}
+
+struct WritePartition {
+    observer: Observer,
+    layout: Layout,
+    scratch: Option<PartitionFrame>,
+    references: Option<Box<ReferenceTopics>>,
 }
 
 impl GossipsubCodec {
@@ -241,6 +279,8 @@ impl GossipsubCodec {
             validation_mode,
             codec,
             capture: None,
+            receive: None,
+            transmit: None,
             max_transmit_sizes,
             max_publish_messages,
             max_control_message_size,
@@ -248,10 +288,23 @@ impl GossipsubCodec {
         }
     }
 
-    pub(crate) fn prepare_frame(&mut self, owner: Option<FrameOwner>) {
+    pub(crate) fn prepare_frame(
+        &mut self,
+        owner: Option<FrameOwner>,
+        scratch: Option<PartitionFrame>,
+        references: Option<Box<ReferenceTopics>>,
+    ) {
         if let Some(capture) = &mut self.capture {
             capture.prepare(owner);
         }
+        if let Some(partition) = &mut self.transmit {
+            partition.scratch = scratch;
+            partition.references = references;
+        }
+    }
+
+    pub(crate) fn take_partition(&mut self) -> Option<PartitionFrame> {
+        self.transmit.as_mut()?.scratch.take()
     }
 
     pub(crate) fn take_frame(&mut self) -> Option<ObjectFrame> {
@@ -321,9 +374,18 @@ impl Encoder for GossipsubCodec {
     fn encode(&mut self, item: Self::Item<'_>, dst: &mut BytesMut) -> Result<(), Self::Error> {
         let start = dst.len();
         self.codec.encode(item, dst)?;
-        if let Some(capture) = &mut self.capture
-            && let Some(frame) = dst.get(start..)
-        {
+        let Some(frame) = dst.get(start..) else {
+            return Ok(());
+        };
+        if let Some(transmit) = &mut self.transmit {
+            let scratch = transmit.scratch.get_or_insert_with(PartitionFrame::default);
+            let references = transmit.references.take();
+            let references = references.as_deref().unwrap_or(&ReferenceTopics::None);
+            transmit
+                .layout
+                .transmit(&transmit.observer, frame, scratch, references.lookup());
+        }
+        if let Some(capture) = &mut self.capture {
             capture.encoded(frame, |frame| {
                 let mut message = frame;
                 if !consume_message_prefix(&mut message, frame.len()).ok()? {
@@ -415,8 +477,23 @@ impl Decoder for GossipsubCodec {
             return Ok(None);
         };
 
-        // Safe to decode with prost
-        let Some(mut rpc) = self.codec.decode(src)? else {
+        // Safe to decode with prost. The optional observer walks the unmodified wire frame.
+        let mut partition = None;
+        let decoded = if let Some(read) = &mut self.receive {
+            self.codec.decode_inspecting(src, |frame, prefix| {
+                let receipt = read.receive.claim(frame.len());
+                partition = read.layout.pending_or_settle(
+                    receipt,
+                    &read.observer,
+                    frame,
+                    prefix,
+                    &mut read.scratch,
+                );
+            })?
+        } else {
+            self.codec.decode(src)?
+        };
+        let Some(mut rpc) = decoded else {
             return Ok(None);
         };
 
@@ -779,6 +856,7 @@ impl Decoder for GossipsubCodec {
         });
 
         Ok(Some(HandlerEvent::Message {
+            partition: partition.map(Box::new),
             rpc: RpcIn {
                 messages,
                 subscriptions: rpc

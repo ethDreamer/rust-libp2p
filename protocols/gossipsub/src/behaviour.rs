@@ -33,6 +33,7 @@ use std::{
 use futures::FutureExt;
 use futures_timer::Delay;
 use hashlink::LinkedHashMap;
+use libp2p_core::protocol_io::{Direction as IoDirection, Owner, PartitionLabel};
 use libp2p_core::{
     Endpoint, Multiaddr,
     multiaddr::Protocol::{Ip4, Ip6},
@@ -62,8 +63,11 @@ use crate::{
     handler::{Handler, HandlerEvent, HandlerIn},
     mcache::MessageCache,
     peer_score::{PeerScore, PeerScoreParams, PeerScoreState, PeerScoreThresholds, RejectReason},
-    protocol::SIGNING_PREFIX,
-    queue::Queue,
+    protocol::{
+        SIGNING_PREFIX,
+        partition::{MAX_REQUEST_IDS, ReceiveTopics, ReferenceTopics},
+    },
+    queue::{Queue, QueuedRpc},
     rpc_proto::proto,
     subscription_filter::{AllowAllSubscriptionFilter, TopicSubscriptionFilter},
     time_cache::DuplicateCache,
@@ -326,6 +330,8 @@ pub struct Behaviour<
     /// An LRU Time cache for storing seen messages (based on their ID). This cache prevents
     /// duplicates from being propagated to the application and on the network.
     duplicate_cache: DuplicateCache<MessageId>,
+    receive_topics: Option<Box<ReceiveTopics>>,
+    transmit_partition: bool,
 
     /// A set of connected peers, indexed by their [`PeerId`] tracking both the [`PeerKind`] and
     /// the set of [`ConnectionId`]s.
@@ -480,8 +486,16 @@ where
         // were received locally.
         validate_config(&privacy, config.validation_mode())?;
 
+        let io_observer = config.protocol_io_observer();
+        let observes_partition = |direction| {
+            io_observer
+                .as_ref()
+                .is_some_and(|observer| observer.0.observes_partition(direction))
+        };
         Ok(Behaviour {
             payload_observer: None,
+            receive_topics: observes_partition(IoDirection::Receive).then(Box::default),
+            transmit_partition: observes_partition(IoDirection::Transmit),
             #[cfg(feature = "partial-messages")]
             partial_payload_observer: None,
             #[cfg(feature = "metrics")]
@@ -715,6 +729,10 @@ where
             topic: raw_message.topic.clone(),
         });
 
+        if let Some(evidence) = &mut self.receive_topics {
+            evidence.record(&msg_id, &raw_message.topic, Instant::now());
+        }
+
         // Check the if the message has been published before
         if self.duplicate_cache.contains(&msg_id) {
             // This message has already been seen. We don't re-publish messages that have already
@@ -774,12 +792,7 @@ where
             if raw_message.raw_protobuf_len() > self.config.idontwant_message_size_threshold()
                 && self.config.idontwant_on_publish()
             {
-                self.send_message(
-                    *peer_id,
-                    RpcOut::IDontWant(IDontWant {
-                        message_ids: vec![msg_id.clone()],
-                    }),
-                );
+                self.send_idontwant(*peer_id, &msg_id, &raw_message.topic);
             }
 
             if self.send_message(
@@ -1427,6 +1440,10 @@ where
         tracing::trace!(peer=%peer_id, "Handling IHAVE for peer");
 
         let mut iwant_ids = HashSet::new();
+        let mut provenance = self
+            .transmit_partition
+            .then(HashMap::<MessageId, Option<TopicHash>>::new);
+        let seen = self.transmit_partition.then(Instant::now);
 
         for (topic, ids) in ihave_msgs {
             // only process the message if we are subscribed
@@ -1459,6 +1476,17 @@ where
 
                 !self.gossip_promises.contains(id)
             }) {
+                if let Some(entries) = &mut provenance {
+                    if let Some(existing) = entries.get_mut(&id) {
+                        if existing.as_ref() != Some(&topic) {
+                            *existing = None;
+                        }
+                    } else if entries.len() == MAX_REQUEST_IDS || topic.as_str().len() > 96 {
+                        provenance = None;
+                    } else {
+                        entries.insert(id.clone(), Some(topic.clone()));
+                    }
+                }
                 // have not seen this message and are not currently requesting it
                 if iwant_ids.insert(id) {
                     // Register the IWANT metric
@@ -1509,11 +1537,24 @@ where
                 iwant_ids_vec
             );
 
-            self.send_message(
+            let references = seen.map(|seen| {
+                Box::new(match provenance {
+                    Some(mut entries) => ReferenceTopics::Request(
+                        seen,
+                        iwant_ids_vec
+                            .iter()
+                            .map(|id| entries.remove(id).flatten())
+                            .collect(),
+                    ),
+                    None => ReferenceTopics::Lost,
+                })
+            });
+            self.send_with_reference_topics(
                 *peer_id,
                 RpcOut::IWant(IWant {
                     message_ids: iwant_ids_vec,
                 }),
+                references,
             );
         }
         tracing::trace!(peer=%peer_id, "Completed IHAVE handling for peer");
@@ -2034,12 +2075,7 @@ where
                 .collect::<HashSet<PeerId>>();
 
             for peer_id in recipient_peers {
-                self.send_message(
-                    peer_id,
-                    RpcOut::IDontWant(IDontWant {
-                        message_ids: vec![msg_id.clone()],
-                    }),
-                );
+                self.send_idontwant(peer_id, &msg_id, &message.topic);
             }
         }
 
@@ -2051,6 +2087,10 @@ where
             || !self.mesh.contains_key(&message.topic)
         {
             return;
+        }
+
+        if let Some(evidence) = &mut self.receive_topics {
+            evidence.record(&msg_id, &message.topic, Instant::now());
         }
 
         if !self.duplicate_cache.insert(msg_id.clone()) {
@@ -3186,6 +3226,32 @@ where
     /// sending the message failed due to the channel to the connection handler being
     /// full (which indicates a slow peer).
     fn send_message(&mut self, peer_id: PeerId, rpc: RpcOut) -> bool {
+        self.send_with_reference_topics(peer_id, rpc, None)
+    }
+
+    fn send_idontwant(&mut self, peer_id: PeerId, id: &MessageId, topic: &TopicHash) {
+        let references = self.transmit_partition.then(|| {
+            Box::new(if topic.as_str().len() <= 96 {
+                ReferenceTopics::Single(Instant::now(), topic.clone())
+            } else {
+                ReferenceTopics::Lost
+            })
+        });
+        self.send_with_reference_topics(
+            peer_id,
+            RpcOut::IDontWant(IDontWant {
+                message_ids: vec![id.clone()],
+            }),
+            references,
+        );
+    }
+
+    fn send_with_reference_topics(
+        &mut self,
+        peer_id: PeerId,
+        rpc: RpcOut,
+        references: Option<Box<ReferenceTopics>>,
+    ) -> bool {
         #[cfg(feature = "metrics")]
         if let Some(m) = self.metrics.as_mut() {
             // register bytes sent on the internal metrics.
@@ -3238,7 +3304,10 @@ where
                 )),
                 _ => None,
             });
-        match peer.messages.try_push(rpc) {
+        match peer.messages.try_push(QueuedRpc {
+            message: rpc,
+            references,
+        }) {
             Ok(()) => {
                 if let (Some(observer), Some((topic, bytes))) = (&self.payload_observer, payload) {
                     observer(PayloadDirection::Outbound, &topic, bytes);
@@ -3642,7 +3711,17 @@ where
             HandlerEvent::Message {
                 rpc,
                 invalid_messages,
+                partition,
             } => {
+                if let Some(partition) = partition {
+                    let now = Instant::now();
+                    partition.settle(|id| {
+                        self.receive_topics.as_ref().map_or(
+                            Owner::Remainder(PartitionLabel::UnresolvedTopic),
+                            |evidence| evidence.resolve(id, now),
+                        )
+                    });
+                }
                 if let Some(observer) = &self.payload_observer {
                     for message in rpc
                         .messages

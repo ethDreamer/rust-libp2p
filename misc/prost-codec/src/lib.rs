@@ -64,6 +64,18 @@ where
     type Error = Error;
 
     fn decode(&mut self, src: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
+        self.decode_inspecting(src, |_, _| {})
+    }
+}
+
+impl<In, Out: Message + Default> Codec<In, Out> {
+    /// Inspect the original frame and its exact prefix width after successful protobuf decoding.
+    /// The read buffer retains later frames and their partial prefixes.
+    pub fn decode_inspecting(
+        &mut self,
+        src: &mut BytesMut,
+        inspect: impl FnOnce(&[u8], usize),
+    ) -> Result<Option<Out>, Error> {
         let (message_length, remaining) = match unsigned_varint::decode::usize(src) {
             Ok((len, remaining)) => (len, remaining),
             Err(unsigned_varint::decode::Error::Insufficient) => return Ok(None),
@@ -84,20 +96,20 @@ where
         let varint_length = src.len() - remaining.len();
 
         // Ensure we can read an entire message.
-        if message_length
+        let Some(total_length) = message_length
             .checked_add(varint_length)
-            .is_none_or(|total_length| src.len() < total_length)
-        {
+            .filter(|length| *length <= src.len())
+        else {
             return Ok(None);
-        }
+        };
 
-        // Safe to advance buffer now.
-        src.advance(varint_length);
-
-        let message_bytes = src.split_to(message_length);
-
-        let message = Self::Item::decode(&message_bytes[..])
+        // Keep the original wire bytes, including prefix, while prost reads an immutable slice.
+        let frame = src.split_to(total_length);
+        let mut message_bytes = &frame[..];
+        message_bytes.advance(varint_length);
+        let message = Out::decode(message_bytes)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        inspect(&frame, varint_length);
 
         Ok(Some(message))
     }
@@ -155,6 +167,56 @@ pub fn consume_message(wire_type: WireType, tag: u32, buf: &mut &[u8]) -> io::Re
     use prost::encoding::skip_field;
     skip_field(wire_type, tag, buf, DecodeContext::default())
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+/// One complete protobuf field in its original encoded form.
+#[derive(Clone, Copy)]
+pub struct WireField<'a> {
+    /// Protobuf tag.
+    pub tag: u32,
+    /// Decoded protobuf wire type.
+    pub wire_type: WireType,
+    /// Full field, including the actual key and, where present, length prefix.
+    pub bytes: &'a [u8],
+    /// Value of a length-delimited field.
+    pub value: Option<&'a [u8]>,
+}
+
+impl<'a> WireField<'a> {
+    /// Return the next field without normalizing, allocating or copying its wire bytes.
+    pub fn read(buf: &mut &'a [u8]) -> Option<Self> {
+        let start = *buf;
+        let (tag, wire_type) = decode_field_tag(buf).ok()?;
+        let value = if wire_type == WireType::LengthDelimited {
+            // Protobuf fields use prost's varint rules, including non-minimal widths.
+            let len = usize::try_from(prost::encoding::decode_varint(buf).ok()?).ok()?;
+            let (value, rest) = buf.split_at_checked(len)?;
+            *buf = rest;
+            Some(value)
+        } else {
+            consume_message(wire_type, tag, buf).ok()?;
+            None
+        };
+        Some(Self {
+            tag,
+            wire_type,
+            bytes: start.get(..start.len().checked_sub(buf.len())?)?,
+            value,
+        })
+    }
+
+    /// Original key and length width of a length-delimited field.
+    pub fn header_len(self) -> usize {
+        self.bytes
+            .len()
+            .saturating_sub(self.value.map_or(0, <[u8]>::len))
+    }
+}
+
+/// Split an already complete frame into its actual prefix length and payload.
+pub fn wire_frame(frame: &[u8]) -> Option<(usize, &[u8])> {
+    let (length, payload) = unsigned_varint::decode::usize(frame).ok()?;
+    (payload.len() == length).then(|| (frame.len() - payload.len(), payload))
 }
 
 /// Locate the data value and up to two intrinsic control values in an encoded,

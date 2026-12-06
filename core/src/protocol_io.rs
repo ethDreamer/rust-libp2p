@@ -11,6 +11,11 @@ use std::{
 
 use futures::{AsyncRead, AsyncWrite};
 
+mod partition;
+pub use partition::{
+    Direction, Framing, Owner, PartitionFrame, PartitionLabel, ReceiveCapture, ReceivedFrame,
+};
+
 /// The native identity domain of an object-bearing frame.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum ObjectPath {
@@ -90,6 +95,19 @@ pub trait Observe: Send + Sync + 'static {
     fn transmitted_object(&self, key: &ObjectKey, bytes: ObjectBytes);
     /// Count accepted candidate bytes whose owner or frame layout could not be established.
     fn unresolved_object(&self, bytes: usize);
+
+    /// Whether this direction requires raw byte classification.
+    fn observes_partition(&self, _direction: Direction) -> bool {
+        false
+    }
+
+    /// Map established on-wire topic bytes to a fixed category or uncovered topic.
+    fn topic_category(&self, _topic: &[u8]) -> PartitionLabel {
+        PartitionLabel::UncoveredTopic
+    }
+
+    /// Add settled bytes to one disjoint topic category or remainder.
+    fn partitioned(&self, _direction: Direction, _label: PartitionLabel, _bytes: usize) {}
 }
 
 /// Shared observer registered once on a protocol.
@@ -194,6 +212,17 @@ pub struct ProtocolStream<T> {
 struct StreamCapture {
     observer: Observer,
     frame: Option<ObjectFrame>,
+    receive: Option<ReceiveCapture>,
+    transmit_partition: bool,
+    partition_frame: Option<PartitionFrame>,
+}
+
+impl Drop for StreamCapture {
+    fn drop(&mut self) {
+        if let Some(receive) = &self.receive {
+            receive.abandon();
+        }
+    }
 }
 
 impl<T> ProtocolStream<T> {
@@ -203,8 +232,14 @@ impl<T> ProtocolStream<T> {
             inner,
             capture: observer.map(|observer| {
                 Box::new(StreamCapture {
+                    receive: observer
+                        .0
+                        .observes_partition(Direction::Receive)
+                        .then(|| ReceiveCapture::new(observer.clone())),
+                    transmit_partition: observer.0.observes_partition(Direction::Transmit),
                     observer,
                     frame: None,
+                    partition_frame: None,
                 })
             }),
         }
@@ -227,11 +262,31 @@ impl<T> ProtocolStream<T> {
         }
     }
 
+    /// Decoder handle for settling original framed bytes.
+    pub fn receive_capture(&self) -> Option<ReceiveCapture> {
+        self.capture.as_ref()?.receive.clone()
+    }
+
+    /// Arm the partition descriptor before the first write of a serialized frame.
+    pub fn arm_partition(&mut self, frame: Option<PartitionFrame>) {
+        if let Some(capture) = &mut self.capture {
+            capture.partition_frame = frame;
+        }
+    }
+
+    /// Reclaim the previous frame's scratch space after its writer has flushed.
+    pub fn reclaim_partition(&mut self) -> Option<PartitionFrame> {
+        self.capture.as_mut()?.partition_frame.take()
+    }
+
     fn received(&self, bytes: usize) {
         if bytes != 0
             && let Some(state) = &self.capture
         {
             state.observer.0.received(bytes);
+            if let Some(receive) = &state.receive {
+                receive.read(bytes);
+            }
         }
     }
 
@@ -241,6 +296,19 @@ impl<T> ProtocolStream<T> {
         }
         if let Some(state) = &mut self.capture {
             state.observer.0.transmitted(bytes);
+            if state.transmit_partition {
+                let record = |bytes, label| {
+                    state
+                        .observer
+                        .0
+                        .partitioned(Direction::Transmit, label, bytes);
+                };
+                if let Some(frame) = &mut state.partition_frame {
+                    frame.accept(bytes, record);
+                } else {
+                    record(bytes, PartitionLabel::CaptureLoss);
+                }
+            }
             if let Some(frame) = &mut state.frame {
                 frame.accept(state.observer.0.as_ref(), bytes);
                 if frame.written == frame.length {

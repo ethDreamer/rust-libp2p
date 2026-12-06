@@ -217,6 +217,7 @@ fn test_handle_iwant_msg_but_already_sent_idontwant() {
         peers[1],
         ConnectionId::new_unchecked(0),
         HandlerEvent::Message {
+            partition: None,
             rpc,
             invalid_messages: vec![],
         },

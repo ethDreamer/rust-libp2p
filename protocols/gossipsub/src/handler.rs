@@ -39,7 +39,7 @@ use prometheus_client::metrics::counter::Counter;
 
 use crate::{
     ValidationError,
-    protocol::{GossipsubStream, ProtocolConfig},
+    protocol::{GossipsubStream, ProtocolConfig, partition::PendingPartition},
     queue::Queue,
     rpc_proto::proto,
     types::{ControlAction, IDontWant, PeerKind, RawMessage, RpcIn, RpcOut},
@@ -54,6 +54,8 @@ pub enum HandlerEvent {
     Message {
         /// The GossipsubRPC message excluding any invalid messages.
         rpc: RpcIn,
+        /// A bounded wire classification waiting for behavior-owned native reference evidence.
+        partition: Option<Box<PendingPartition>>,
         /// Any invalid messages that were received in the RPC, along with the associated
         /// validation error.
         invalid_messages: Vec<(RawMessage, ValidationError)>,
@@ -295,7 +297,10 @@ impl EnabledHandler {
             {
                 // outbound idle state
                 Some(OutboundSubstreamState::WaitingOutput(mut substream)) => {
-                    if let Poll::Ready(mut message) = Pin::new(&mut self.message_queue).poll_pop(cx)
+                    if let Poll::Ready(crate::queue::QueuedRpc {
+                        mut message,
+                        references,
+                    }) = Pin::new(&mut self.message_queue).poll_pop(cx)
                     {
                         tracing::debug!(peer=%self.peer_id, ?message, "Sending gossipsub message");
                         if let RpcOut::Publish {
@@ -328,7 +333,10 @@ impl EnabledHandler {
                             ),
                             _ => None,
                         };
-                        substream.codec_mut().prepare_frame(owner);
+                        let partition = substream.reclaim_partition();
+                        substream
+                            .codec_mut()
+                            .prepare_frame(owner, partition, references);
                         self.outbound_substream = Some(OutboundSubstreamState::PendingSend(
                             substream,
                             Box::new(message.into_protobuf()),
@@ -349,6 +357,8 @@ impl EnabledHandler {
                                     // tracking bytes before any poll can write the new frame.
                                     let frame = substream.codec_mut().take_frame();
                                     substream.arm(frame);
+                                    let partition = substream.codec_mut().take_partition();
+                                    substream.arm_partition(partition);
                                     self.outbound_substream =
                                         Some(OutboundSubstreamState::PendingFlush(substream))
                                 }

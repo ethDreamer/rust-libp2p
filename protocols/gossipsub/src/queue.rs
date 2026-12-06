@@ -25,9 +25,15 @@ use std::{
     task::{Context, Poll, Waker},
 };
 
-use crate::{MessageId, types::RpcOut};
+use crate::{MessageId, protocol::partition::ReferenceTopics, types::RpcOut};
 
 const CONTROL_MSGS_LIMIT: usize = 20_000;
+
+#[derive(Debug)]
+pub(crate) struct QueuedRpc {
+    pub(crate) message: RpcOut,
+    pub(crate) references: Option<Box<ReferenceTopics>>,
+}
 
 /// An async priority queue used to dispatch messages from the `NetworkBehaviour`
 /// Provides a clean abstraction over high-priority (unbounded), control (bounded),
@@ -60,26 +66,24 @@ impl Queue {
 
     /// Try to push a message to the Queue, return Err if the queue is full,
     /// which will only happen for control and non priority messages.
-    pub(crate) fn try_push(&mut self, message: RpcOut) -> Result<(), Box<RpcOut>> {
-        match message {
+    pub(crate) fn try_push(&mut self, queued: QueuedRpc) -> Result<(), Box<RpcOut>> {
+        match queued.message {
             RpcOut::Extensions(_)
             | RpcOut::Subscribe { .. }
             | RpcOut::SubscribeMany(_)
             | RpcOut::Unsubscribe(_) => {
-                self.priority
-                    .try_push(message)
-                    .expect("Shared is unbounded");
+                self.priority.try_push(queued).expect("Shared is unbounded");
                 Ok(())
             }
             RpcOut::Graft(_) | RpcOut::Prune(_) | RpcOut::IDontWant(_) => {
-                self.control.try_push(message)
+                self.control.try_push(queued)
             }
             RpcOut::Publish { .. }
             | RpcOut::IHave(_)
             | RpcOut::TestExtension
-            | RpcOut::IWant(_) => self.non_priority.try_push(message),
+            | RpcOut::IWant(_) => self.non_priority.try_push(queued),
             #[cfg(feature = "partial-messages")]
-            RpcOut::PartialMessage(_) => self.non_priority.try_push(message),
+            RpcOut::PartialMessage(_) => self.non_priority.try_push(queued),
         }
     }
 
@@ -107,7 +111,7 @@ impl Queue {
     }
 
     /// Pop an element from the queue.
-    pub(crate) fn poll_pop(&mut self, cx: &mut Context) -> Poll<RpcOut> {
+    pub(crate) fn poll_pop(&mut self, cx: &mut Context) -> Poll<QueuedRpc> {
         // First we try the priority messages.
         if let Poll::Ready(rpc) = Pin::new(&mut self.priority).poll_pop(cx) {
             return Poll::Ready(rpc);
@@ -227,7 +231,7 @@ impl Shared {
     }
 
     /// Pop an element from the queue.
-    pub(crate) fn poll_pop(self: std::pin::Pin<&mut Self>, cx: &mut Context) -> Poll<RpcOut> {
+    pub(crate) fn poll_pop(self: std::pin::Pin<&mut Self>, cx: &mut Context) -> Poll<QueuedRpc> {
         let mut guard = self.inner.lock().expect("lock to not be poisoned");
         match guard.queue.pop_front() {
             Some(t) => Poll::Ready(t),
@@ -241,16 +245,16 @@ impl Shared {
         }
     }
 
-    pub(crate) fn try_push(&mut self, message: RpcOut) -> Result<(), Box<RpcOut>> {
+    pub(crate) fn try_push(&mut self, queued: QueuedRpc) -> Result<(), Box<RpcOut>> {
         let mut guard = self.inner.lock().expect("lock to not be poisoned");
         if self
             .capacity
             .is_some_and(|capacity| guard.queue.len() >= capacity)
         {
-            return Err(Box::new(message));
+            return Err(Box::new(queued.message));
         }
 
-        guard.queue.push_back(message);
+        guard.queue.push_back(queued);
         // Wake pending registered pops.
         for (_, s) in guard.pending_pops.drain() {
             s.wake();
@@ -262,9 +266,9 @@ impl Shared {
     /// Retain only the elements specified by the predicate.
     /// In other words, remove all elements e for which f(&e) returns false. The elements are
     /// visited in unsorted (and unspecified) order. Returns the cleared messages.
-    pub(crate) fn retain<F: FnMut(&RpcOut) -> bool>(&mut self, f: F) {
+    pub(crate) fn retain<F: FnMut(&RpcOut) -> bool>(&mut self, mut f: F) {
         let mut shared = self.inner.lock().expect("lock to not be poisoned");
-        shared.queue.retain(f);
+        shared.queue.retain(|queued| f(&queued.message));
     }
 
     /// Check if the queue is empty.
@@ -285,7 +289,7 @@ impl Shared {
     #[cfg(test)]
     pub(crate) fn try_pop(&mut self) -> Option<RpcOut> {
         let mut guard = self.inner.lock().expect("lock to not be poisoned");
-        guard.queue.pop_front()
+        guard.queue.pop_front().map(|queued| queued.message)
     }
 }
 
@@ -299,6 +303,6 @@ impl Drop for Shared {
 /// The shared stated by the `NetworkBehaviour`s and the `ConnectionHandler`s.
 #[derive(Debug)]
 struct SharedInner {
-    queue: VecDeque<RpcOut>,
+    queue: VecDeque<QueuedRpc>,
     pending_pops: HashMap<usize, Waker>,
 }

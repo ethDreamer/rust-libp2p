@@ -1628,6 +1628,7 @@ fn test_partial_messages_two_node_exchange() {
         peer2,
         ConnectionId::new_unchecked(0),
         HandlerEvent::Message {
+            partition: None,
             rpc: RpcIn {
                 messages: vec![],
                 subscriptions: vec![],
@@ -1904,6 +1905,7 @@ fn test_partial_messages_no_redundant_response_on_receive() {
         peer,
         ConnectionId::new_unchecked(0),
         HandlerEvent::Message {
+            partition: None,
             rpc: RpcIn {
                 messages: vec![],
                 subscriptions: vec![],

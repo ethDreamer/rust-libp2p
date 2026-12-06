@@ -62,6 +62,12 @@ pub enum MessageAcceptance {
 #[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct MessageId(pub Vec<u8>);
 
+impl std::borrow::Borrow<[u8]> for MessageId {
+    fn borrow(&self) -> &[u8] {
+        &self.0
+    }
+}
+
 impl MessageId {
     pub fn new(value: &[u8]) -> Self {
         Self(value.to_vec())
