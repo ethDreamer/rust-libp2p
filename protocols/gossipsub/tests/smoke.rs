@@ -221,3 +221,154 @@ fn multi_hop_propagation() {
         .max_tests(5)
         .quickcheck(prop as fn(u8, u64) -> TestResult)
 }
+
+#[derive(Default)]
+struct WireCounts {
+    received: std::sync::atomic::AtomicUsize,
+    transmitted: std::sync::atomic::AtomicUsize,
+    owned: std::sync::Mutex<Vec<(Vec<u8>, libp2p_core::protocol_io::ObjectBytes)>>,
+}
+
+impl libp2p_core::protocol_io::Observe for WireCounts {
+    fn received(&self, bytes: usize) {
+        self.received
+            .fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn transmitted(&self, bytes: usize) {
+        self.transmitted
+            .fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn observes_object(&self, path: libp2p_core::protocol_io::ObjectPath, topic: &[u8]) -> bool {
+        path == libp2p_core::protocol_io::ObjectPath::GossipPublish && topic == b"accepted-prefix"
+    }
+
+    fn transmitted_object(
+        &self,
+        key: &libp2p_core::protocol_io::ObjectKey,
+        bytes: libp2p_core::protocol_io::ObjectBytes,
+    ) {
+        assert_eq!(key.topic(), b"accepted-prefix");
+        self.owned.lock().unwrap().push((key.id().to_vec(), bytes));
+    }
+
+    fn unresolved_object(&self, _: usize) {
+        panic!("single publish has one established owner");
+    }
+}
+
+#[tokio::test]
+async fn selected_wire_accounting_preserves_fanout_and_native_message_id() {
+    use libp2p_core::protocol_io::Observer;
+    use std::sync::{Arc, atomic::Ordering::Relaxed};
+
+    let make_node = |observe: bool, counter: Arc<WireCounts>| -> Swarm<gossipsub::Behaviour> {
+        Swarm::new_ephemeral_tokio(|_| {
+            let mut config = gossipsub::ConfigBuilder::default()
+                .heartbeat_initial_delay(Duration::from_secs(60))
+                .heartbeat_interval(Duration::from_secs(60))
+                .validation_mode(ValidationMode::Anonymous)
+                .message_id_fn(|message| {
+                    gossipsub::MessageId::from(message.data.get(..20).unwrap_or(&message.data))
+                })
+                .flood_publish(false)
+                .build()
+                .unwrap();
+            if observe {
+                config.set_protocol_io_observer(Observer(counter));
+            }
+            gossipsub::Behaviour::new(MessageAuthenticity::Anonymous, config).unwrap()
+        })
+    };
+    let mut results = Vec::new();
+    for observe in [false, true] {
+        let counters = [(); 3].map(|_| Arc::new(WireCounts::default()));
+        let mut origin = make_node(observe, counters[0].clone());
+        let mut one = make_node(observe, counters[1].clone());
+        let mut two = make_node(observe, counters[2].clone());
+        let topic = gossipsub::IdentTopic::new("accepted-prefix");
+        for node in [&mut one, &mut two] {
+            node.behaviour_mut().subscribe(&topic).unwrap();
+            node.listen().with_memory_addr_external().await;
+            origin.connect(node).await;
+        }
+
+        time::timeout(Duration::from_secs(5), async {
+            let topic_hash = topic.hash();
+            while origin
+                .behaviour()
+                .all_peers()
+                .filter(|(_, topics)| topics.contains(&&topic_hash))
+                .count()
+                < 2
+            {
+                tokio::select! {
+                    _ = origin.select_next_some() => {}
+                    _ = one.select_next_some() => {}
+                    _ = two.select_next_some() => {}
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        let bytes = vec![3; 257]; // Multi-byte protobuf and frame lengths.
+        let id = origin
+            .behaviour_mut()
+            .publish(topic.clone(), bytes.clone())
+            .unwrap();
+        assert!(
+            origin
+                .behaviour_mut()
+                .publish(topic.clone(), bytes.clone())
+                .is_err()
+        );
+        let (mut from_one, mut from_two) = (false, false);
+        time::timeout(Duration::from_secs(5), async {
+            while !(from_one && from_two) {
+                tokio::select! {
+                    _ = origin.select_next_some() => {}
+                    event = one.select_next_some() => {
+                        if let Ok(gossipsub::Event::Message { message_id, message, .. }) = event.try_into_behaviour_event() {
+                            assert_eq!(message_id, id);
+                            assert_eq!(message.data, bytes);
+                            from_one = true;
+                        }
+                    }
+                    event = two.select_next_some() => {
+                        if let Ok(gossipsub::Event::Message { message_id, message, .. }) = event.try_into_behaviour_event() {
+                            assert_eq!(message_id, id);
+                            assert_eq!(message.data, bytes);
+                            from_two = true;
+                        }
+                    }
+                }
+            }
+        }).await.unwrap();
+        results.push(id.clone());
+
+        let owned = counters[0].owned.lock().unwrap();
+        if observe {
+            assert_eq!(owned.len(), 2, "one owned native frame per recipient");
+            assert!(
+                owned
+                    .iter()
+                    .all(|(key, bytes)| key == &id.0 && bytes.data == 257 && bytes.control == 0)
+            );
+            let total_owned: usize = owned
+                .iter()
+                .map(|(_, bytes)| bytes.data + bytes.control + bytes.framing)
+                .sum();
+            assert_eq!(
+                counters[0].transmitted.load(Relaxed),
+                counters[1].received.load(Relaxed) + counters[2].received.load(Relaxed)
+            );
+            assert!(counters[0].transmitted.load(Relaxed) >= total_owned);
+        } else {
+            assert!(owned.is_empty());
+            assert_eq!(counters[0].transmitted.load(Relaxed), 0);
+        }
+    }
+    assert_eq!(results[0], results[1]);
+}
