@@ -869,7 +869,7 @@ fn iwant_partition_evidence_follows_native_shuffle_and_truncation() {
     while let Poll::Ready(queued) = queue.poll_pop(&mut context) {
         if let RpcOut::IWant(IWant { message_ids }) = queued.message {
             requests += 1;
-            assert_eq!(message_ids, [id.clone()]);
+            assert_eq!(message_ids, std::slice::from_ref(&id));
             let references = queued.references.unwrap();
             assert_eq!(
                 references.lookup()(&id.0),

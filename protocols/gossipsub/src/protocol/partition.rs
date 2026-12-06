@@ -756,6 +756,51 @@ mod tests {
     }
 
     #[test]
+    fn multibyte_fields_and_a_capped_frame_settle_accepted_prefixes() {
+        futures::executor::block_on(async {
+            let (counts, observer) = setup();
+            // A multi-byte frame length followed by a multi-byte unsupported key and
+            // length. The single unsupported field owns the outer prefix as well.
+            let mut unknown = vec![0x84, 0x01, 0xfa, 0x01, 0x80, 0x01];
+            unknown.extend([9; 128]);
+            let mut frame = PartitionFrame::default();
+            let mut layout = Layout::default();
+            for prefix in 0..=unknown.len() {
+                layout.transmit(&observer, &unknown, &mut frame, |_| unresolved());
+                let mut stream =
+                    ProtocolStream::new(Cursor::new(Vec::new()), Some(observer.clone()));
+                stream.arm_partition(Some(frame));
+                // A cut can occur inside the frame length, field key, field length or value.
+                stream.write_all(&unknown[..prefix]).await.unwrap();
+                frame = stream.reclaim_partition().unwrap();
+            }
+            assert_eq!(counts.bytes(UnknownField), (0..=unknown.len()).sum());
+
+            let mut rpc = Vec::new();
+            for i in 0..1100 {
+                rpc.extend_from_slice(if i % 2 == 0 {
+                    b"\x0a\x05\x12\x03agg"
+                } else {
+                    b"\x0a\x05\x12\x03ptc"
+                });
+            }
+            let mut mixed = Vec::new();
+            prost::encoding::encode_varint(rpc.len() as u64, &mut mixed);
+            mixed.extend_from_slice(&rpc);
+            let config = ProtocolConfig {
+                io_observer: Some(observer),
+                ..Default::default()
+            };
+            let length = mixed.len();
+            let (mut stream, _) =
+                config.selected_stream(Cursor::new(mixed), GOSSIPSUB_1_3_0_PROTOCOL);
+            let event = stream.next().await.unwrap().unwrap();
+            assert!(matches!(event, HandlerEvent::Message { .. }));
+            assert_eq!(counts.bytes(CaptureLoss), length);
+        });
+    }
+
+    #[test]
     fn local_native_evidence_conflicts_expires_and_censors_overflow() {
         let mut topics = ReceiveTopics::default();
         let then = Instant::now();
