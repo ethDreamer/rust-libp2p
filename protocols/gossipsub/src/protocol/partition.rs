@@ -1,6 +1,10 @@
 //! A bounded walk of original MeshSub protobuf fields, independent of routing and filtering.
 
-use std::{ops::Range, time::Duration};
+use std::{
+    hash::{BuildHasher, RandomState},
+    ops::Range,
+    time::Duration,
+};
 
 use hashlink::LinkedHashMap;
 use web_time::Instant;
@@ -428,11 +432,52 @@ fn live(seen: Instant, now: Instant) -> bool {
         .is_some_and(|age| age < MAX_REFERENCE_AGE)
 }
 
+// Loss buckets are independent of exact ID retention. A collision can only defer attribution.
+const LOSS_BUCKETS: usize = 4_096;
+const EXPIRE_PER_INSERT: usize = 64;
+
+#[derive(Default)]
+struct LossIndex {
+    hasher: RandomState,
+    buckets: Vec<Option<(Instant, Instant)>>,
+}
+
+impl LossIndex {
+    fn index(&self, id: &[u8]) -> usize {
+        (self.hasher.hash_one(id) % LOSS_BUCKETS as u64) as usize
+    }
+
+    fn mark(&mut self, id: &[u8], now: Instant) {
+        if self.buckets.is_empty() {
+            self.buckets.resize(LOSS_BUCKETS, None);
+        }
+        let index = self.index(id);
+        if let Some(bucket) = self.buckets.get_mut(index) {
+            let first = bucket
+                .filter(|(_, last)| live(*last, now))
+                .map_or(now, |(first, _)| first);
+            *bucket = Some((first, now));
+        }
+    }
+
+    fn recent(&self, id: &[u8], at: Instant) -> Option<Instant> {
+        let (first, last) = self.buckets.get(self.index(id)).copied().flatten()?;
+        let until = last.checked_add(MAX_REFERENCE_AGE)?;
+        (first <= at && at < until).then_some(until)
+    }
+}
+
+struct ReceiveTopic {
+    seen: Instant,
+    topic: Option<TopicHash>,
+    lost_until: Option<Instant>,
+}
+
 /// Native local ID plus topic from the client's existing ID computation, never from peer claims.
 #[derive(Default)]
 pub(crate) struct ReceiveTopics {
-    entries: LinkedHashMap<MessageId, (Instant, Option<TopicHash>)>,
-    overflow: Option<Instant>,
+    entries: LinkedHashMap<MessageId, ReceiveTopic>,
+    loss: LossIndex,
 }
 
 impl ReceiveTopics {
@@ -440,45 +485,60 @@ impl ReceiveTopics {
         if id.0.is_empty() || id.0.len() > 48 {
             return;
         }
-        while self
-            .entries
-            .front()
-            .is_some_and(|(_, (seen, _))| !live(*seen, now))
-        {
+        for _ in 0..EXPIRE_PER_INSERT {
+            if !self
+                .entries
+                .front()
+                .is_some_and(|(_, entry)| !live(entry.seen, now))
+            {
+                break;
+            }
             self.entries.pop_front();
         }
-        if let Some((seen, evidence)) = self.entries.to_back(id) {
-            *seen = now;
-            if evidence.as_ref() != Some(topic) {
-                *evidence = None;
+        let supported_topic = !topic.as_str().is_empty() && topic.as_str().len() <= 96;
+        if let Some(entry) = self.entries.to_back(id) {
+            if !live(entry.seen, now) {
+                // A recently seen entry in a busy index can outlast a bounded sweep.
+                entry.topic = supported_topic.then(|| topic.clone());
+                if !supported_topic {
+                    self.loss.mark(&id.0, now);
+                }
+                entry.lost_until = self.loss.recent(&id.0, now);
+            } else if entry.topic.as_ref() != Some(topic) {
+                entry.topic = None;
             }
+            entry.seen = now;
             return;
         }
-        if topic.as_str().is_empty()
-            || topic.as_str().len() > 96
-            || self.entries.len() == MAX_CACHED_IDS
-        {
-            self.overflow = Some(now);
+        if !supported_topic || self.entries.len() == MAX_CACHED_IDS {
+            self.loss.mark(&id.0, now);
             return;
         }
-        // Refused evidence can conflict with a later observation of an ID we could not retain.
-        if self.overflow.is_some_and(|seen| live(seen, now)) {
-            self.overflow = Some(now);
-            return;
-        }
-        self.entries.insert(id.clone(), (now, Some(topic.clone())));
+        self.entries.insert(
+            id.clone(),
+            ReceiveTopic {
+                seen: now,
+                topic: Some(topic.clone()),
+                lost_until: self.loss.recent(&id.0, now),
+            },
+        );
     }
 
     pub(crate) fn resolve(&self, id: &[u8], now: Instant) -> Owner<'_> {
-        if let Some((seen, evidence)) = self.entries.get(id)
-            && live(*seen, now)
+        let lost = Owner::Remainder(PartitionLabel::CaptureLoss);
+        if let Some(entry) = self.entries.get(id)
+            && live(entry.seen, now)
         {
-            return evidence
+            if entry.lost_until.is_some_and(|until| now < until) {
+                return lost;
+            }
+            return entry
+                .topic
                 .as_ref()
                 .map_or_else(unresolved, |topic| Owner::Topic(topic.as_str().as_bytes()));
         }
-        if self.overflow.is_some_and(|seen| live(seen, now)) {
-            Owner::Remainder(PartitionLabel::CaptureLoss)
+        if self.loss.recent(id, now).is_some() {
+            lost
         } else {
             unresolved()
         }
@@ -801,28 +861,52 @@ mod tests {
     }
 
     #[test]
-    fn local_native_evidence_conflicts_expires_and_censors_overflow() {
+    fn local_native_evidence_recovers_during_traffic_after_scoped_overflow() {
         let mut topics = ReceiveTopics::default();
-        let then = Instant::now();
-        let ago = then.checked_sub(MAX_REFERENCE_AGE).unwrap();
-        let id = MessageId::new(b"alice");
+        let start = Instant::now();
+        let conflict = MessageId::new(b"conflict");
+        let lost = MessageId::new(b"lost");
         let agg = TopicHash::from_raw("agg");
         let ptc = TopicHash::from_raw("ptc");
-        topics.record(&id, &agg, ago);
-        assert_eq!(topics.resolve(b"alice", then), unresolved());
-        topics.record(&id, &agg, then);
-        assert_eq!(topics.resolve(b"alice", then), Owner::Topic(b"agg"));
-        topics.record(&id, &ptc, then);
-        assert_eq!(topics.resolve(b"alice", then), unresolved());
-        assert_eq!(topics.resolve(b"unknown", then), unresolved());
-        for id in 0..MAX_CACHED_IDS {
-            topics.record(&MessageId::new(&id.to_le_bytes()), &ptc, then);
+        let unrelated = (0u64..)
+            .map(|i| MessageId::new(&i.to_le_bytes()))
+            .find(|id| topics.loss.index(&id.0) != topics.loss.index(&lost.0))
+            .unwrap();
+        topics.record(&conflict, &agg, start);
+        topics.record(&conflict, &ptc, start);
+        for i in 0..MAX_CACHED_IDS - 1 {
+            let id = MessageId::new(format!("initial-{i}").as_bytes());
+            topics.record(&id, &agg, start);
         }
         assert_eq!(topics.entries.len(), MAX_CACHED_IDS);
+        let time = |s| start + Duration::from_secs(s);
+        topics.record(&lost, &agg, time(1));
         assert_eq!(
-            topics.resolve(b"unknown", then),
+            topics.resolve(&lost.0, time(1)),
             Owner::Remainder(CaptureLoss)
         );
-        assert_eq!(topics.resolve(b"alice", then), unresolved());
+        assert_eq!(topics.resolve(&unrelated.0, time(1)), unresolved());
+        assert_eq!(topics.resolve(&conflict.0, time(1)), unresolved());
+        topics.record(&lost, &agg, time(45));
+        // Capacity is available now, even though this particular ID had older lost evidence.
+        topics.record(&lost, &ptc, time(60));
+        topics.record(&unrelated, &agg, time(60));
+        assert_eq!(
+            topics.resolve(&lost.0, time(60)),
+            Owner::Remainder(CaptureLoss)
+        );
+        assert_eq!(topics.resolve(&unrelated.0, time(60)), Owner::Topic(b"agg"));
+        for second in [70, 90, 104, 105, 145, 190, 235] {
+            topics.record(&lost, &ptc, time(second));
+            let neighboring = MessageId::new(format!("ongoing-{second}").as_bytes());
+            topics.record(&neighboring, &agg, time(second));
+            let expected = if second < 105 {
+                Owner::Remainder(CaptureLoss)
+            } else {
+                Owner::Topic(b"ptc")
+            };
+            assert_eq!(topics.resolve(&lost.0, time(second)), expected);
+        }
+        assert_eq!(topics.resolve(&unrelated.0, time(235)), unresolved());
     }
 }
