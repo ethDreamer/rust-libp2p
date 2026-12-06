@@ -23,9 +23,8 @@ use std::{
     task::{Context, Poll},
 };
 
-use asynchronous_codec::Framed;
 use futures::{StreamExt, future::Either, prelude::*};
-use libp2p_core::{PeerId, upgrade::DeniedUpgrade};
+use libp2p_core::{PeerId, protocol_io::ObjectPath, upgrade::DeniedUpgrade};
 use libp2p_swarm::{
     Stream,
     handler::{
@@ -40,7 +39,7 @@ use prometheus_client::metrics::counter::Counter;
 
 use crate::{
     ValidationError,
-    protocol::{GossipsubCodec, ProtocolConfig},
+    protocol::{GossipsubStream, ProtocolConfig},
     queue::Queue,
     rpc_proto::proto,
     types::{ControlAction, IDontWant, PeerKind, RawMessage, RpcIn, RpcOut},
@@ -150,9 +149,9 @@ pub enum DisabledHandler {
 /// State of the inbound substream, opened either by us or by the remote.
 enum InboundSubstreamState {
     /// Waiting for a message from the remote. The idle state for an inbound substream.
-    WaitingInput(Framed<Stream, GossipsubCodec>),
+    WaitingInput(GossipsubStream<Stream>),
     /// The substream is being closed.
-    Closing(Framed<Stream, GossipsubCodec>),
+    Closing(GossipsubStream<Stream>),
     /// An error occurred during processing.
     Poisoned,
 }
@@ -160,11 +159,11 @@ enum InboundSubstreamState {
 /// State of the outbound substream, opened either by us or by the remote.
 enum OutboundSubstreamState {
     /// Waiting for the user to send a message. The idle state for an outbound substream.
-    WaitingOutput(Framed<Stream, GossipsubCodec>),
+    WaitingOutput(GossipsubStream<Stream>),
     /// Waiting to send a message to the remote.
-    PendingSend(Framed<Stream, GossipsubCodec>, Box<proto::Rpc>),
+    PendingSend(GossipsubStream<Stream>, Box<proto::Rpc>),
     /// Waiting to flush the substream so that the data arrives to the remote.
-    PendingFlush(Framed<Stream, GossipsubCodec>),
+    PendingFlush(GossipsubStream<Stream>),
     /// An error occurred during processing.
     Poisoned,
 }
@@ -199,7 +198,7 @@ impl Handler {
 impl EnabledHandler {
     fn on_fully_negotiated_inbound(
         &mut self,
-        (substream, peer_kind): (Framed<Stream, GossipsubCodec>, PeerKind),
+        (substream, peer_kind): (GossipsubStream<Stream>, PeerKind),
     ) {
         // update the known kind of peer
         if self.peer_kind.is_none() {
@@ -295,7 +294,7 @@ impl EnabledHandler {
                 .replace(OutboundSubstreamState::Poisoned)
             {
                 // outbound idle state
-                Some(OutboundSubstreamState::WaitingOutput(substream)) => {
+                Some(OutboundSubstreamState::WaitingOutput(mut substream)) => {
                     if let Poll::Ready(mut message) = Pin::new(&mut self.message_queue).poll_pop(cx)
                     {
                         tracing::debug!(peer=%self.peer_id, ?message, "Sending gossipsub message");
@@ -311,6 +310,25 @@ impl EnabledHandler {
                                 HandlerEvent::MessageDropped(message),
                             ));
                         }
+                        let owner = match &message {
+                            RpcOut::Publish {
+                                message_id,
+                                message,
+                                ..
+                            } => substream.frame_owner(
+                                ObjectPath::GossipPublish,
+                                message.topic.as_str().as_bytes(),
+                                &message_id.0,
+                            ),
+                            #[cfg(feature = "partial-messages")]
+                            RpcOut::PartialMessage(message) => substream.frame_owner(
+                                ObjectPath::GossipPartial,
+                                message.topic_hash.as_str().as_bytes(),
+                                &message.group_id,
+                            ),
+                            _ => None,
+                        };
+                        substream.codec_mut().prepare_frame(owner);
                         self.outbound_substream = Some(OutboundSubstreamState::PendingSend(
                             substream,
                             Box::new(message.into_protobuf()),
@@ -327,6 +345,10 @@ impl EnabledHandler {
                         Poll::Ready(Ok(())) => {
                             match Sink::start_send(Pin::new(&mut substream), *message) {
                                 Ok(()) => {
+                                    // The previous frame was flushed before this encode. Start
+                                    // tracking bytes before any poll can write the new frame.
+                                    let frame = substream.codec_mut().take_frame();
+                                    substream.arm(frame);
                                     self.outbound_substream =
                                         Some(OutboundSubstreamState::PendingFlush(substream))
                                 }

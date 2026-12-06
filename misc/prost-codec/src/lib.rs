@@ -1,6 +1,6 @@
 #![cfg_attr(docsrs, feature(doc_cfg, doc_auto_cfg))]
 
-use std::{io, marker::PhantomData};
+use std::{io, marker::PhantomData, ops::Range};
 
 use asynchronous_codec::{Decoder, Encoder};
 use bytes::{Buf, BytesMut};
@@ -155,6 +155,60 @@ pub fn consume_message(wire_type: WireType, tag: u32, buf: &mut &[u8]) -> io::Re
     use prost::encoding::skip_field;
     skip_field(wire_type, tag, buf, DecodeContext::default())
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+/// Locate the data value and up to two intrinsic control values in an encoded,
+/// length-prefixed frame with a single object owner. Any other recognized fields
+/// and the keys and length prefixes are outside the returned value ranges.
+/// Returns `None` for an unexpected wire shape, tag, duplicate field or extra entry.
+pub fn object_value_ranges(
+    frame: &[u8],
+    envelope_tag: Option<u32>,
+    recognized_tags: &[u32],
+    data_tag: u32,
+    control_tags: [u32; 2],
+) -> Option<[Range<usize>; 3]> {
+    fn take_value<'a>(buf: &mut &'a [u8]) -> Option<(u32, &'a [u8])> {
+        let (tag, wire_type) = decode_field_tag(buf).ok()?;
+        if wire_type != WireType::LengthDelimited {
+            return None;
+        }
+        let (len, remaining) = unsigned_varint::decode::usize(buf).ok()?;
+        let (field, rest) = remaining.split_at_checked(len)?;
+        *buf = rest;
+        Some((tag, field))
+    }
+
+    let (len, mut object) = unsigned_varint::decode::usize(frame).ok()?;
+    if object.len() != len {
+        return None;
+    }
+    if let Some(expected) = envelope_tag {
+        let (tag, message) = take_value(&mut object)?;
+        if tag != expected || !object.is_empty() {
+            return None;
+        }
+        object = message;
+    }
+
+    let mut ranges = [0..0, 0..0, 0..0];
+    let mut seen = 0u64;
+    while !object.is_empty() {
+        let (tag, value) = take_value(&mut object)?;
+        let bit = 1u64.checked_shl(tag)?;
+        if seen & bit != 0 || !recognized_tags.contains(&tag) {
+            return None;
+        }
+        seen |= bit;
+        let index = [data_tag, control_tags[0], control_tags[1]]
+            .iter()
+            .position(|&field_tag| field_tag == tag);
+        if let Some(range) = index.and_then(|index| ranges.get_mut(index)) {
+            let start = (value.as_ptr() as usize).checked_sub(frame.as_ptr() as usize)?;
+            *range = start..start.checked_add(value.len())?;
+        }
+    }
+    Some(ranges)
 }
 
 #[cfg(test)]

@@ -24,7 +24,10 @@ use asynchronous_codec::{Decoder, Encoder, Framed};
 use byteorder::{BigEndian, ByteOrder};
 use bytes::BytesMut;
 use futures::prelude::*;
-use libp2p_core::{InboundUpgrade, OutboundUpgrade, UpgradeInfo};
+use libp2p_core::{
+    InboundUpgrade, OutboundUpgrade, UpgradeInfo,
+    protocol_io::{FrameCapture, FrameOwner, ObjectFrame, Observer, ProtocolStream},
+};
 use libp2p_identity::{PeerId, PublicKey};
 use libp2p_swarm::StreamProtocol;
 use prost::Message;
@@ -74,6 +77,7 @@ pub(crate) const FLOODSUB_PROTOCOL: ProtocolId = ProtocolId {
 pub struct ProtocolConfig {
     /// The Gossipsub protocol id to listen on.
     pub(crate) protocol_ids: Vec<ProtocolId>,
+    pub(crate) io_observer: Option<Observer>,
     /// Determines the level of validation to be done on incoming messages.
     pub(crate) validation_mode: ValidationMode,
     /// The default max transmit size.
@@ -93,6 +97,7 @@ impl Default for ProtocolConfig {
     fn default() -> Self {
         Self {
             validation_mode: ValidationMode::Strict,
+            io_observer: None,
             protocol_ids: vec![
                 GOSSIPSUB_1_3_0_PROTOCOL,
                 GOSSIPSUB_1_2_0_PROTOCOL,
@@ -142,29 +147,48 @@ impl UpgradeInfo for ProtocolConfig {
     }
 }
 
+pub(crate) type GossipsubStream<T> = Framed<ProtocolStream<T>, GossipsubCodec>;
+
+impl ProtocolConfig {
+    fn selected_stream<T: AsyncRead + AsyncWrite + Unpin>(
+        self,
+        socket: T,
+        protocol_id: ProtocolId,
+    ) -> (GossipsubStream<T>, PeerKind) {
+        let observer = self.io_observer.filter(|_| {
+            matches!(
+                protocol_id.as_ref(),
+                "/meshsub/1.0.0" | "/meshsub/1.1.0" | "/meshsub/1.2.0" | "/meshsub/1.3.0"
+            )
+        });
+        let mut codec = GossipsubCodec::new(
+            self.default_max_transmit_size,
+            self.validation_mode,
+            self.max_transmit_sizes,
+            self.max_publish_messages,
+            self.max_control_message_size,
+            self.max_control_messages,
+        );
+        if observer.is_some() {
+            codec.capture = Some(Box::default());
+        }
+        (
+            Framed::new(ProtocolStream::new(socket, observer), codec),
+            protocol_id.kind,
+        )
+    }
+}
+
 impl<TSocket> InboundUpgrade<TSocket> for ProtocolConfig
 where
     TSocket: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    type Output = (Framed<TSocket, GossipsubCodec>, PeerKind);
+    type Output = (GossipsubStream<TSocket>, PeerKind);
     type Error = Infallible;
     type Future = Pin<Box<dyn Future<Output = Result<Self::Output, Self::Error>> + Send>>;
 
     fn upgrade_inbound(self, socket: TSocket, protocol_id: Self::Info) -> Self::Future {
-        Box::pin(future::ok((
-            Framed::new(
-                socket,
-                GossipsubCodec::new(
-                    self.default_max_transmit_size,
-                    self.validation_mode,
-                    self.max_transmit_sizes,
-                    self.max_publish_messages,
-                    self.max_control_message_size,
-                    self.max_control_messages,
-                ),
-            ),
-            protocol_id.kind,
-        )))
+        Box::pin(future::ok(self.selected_stream(socket, protocol_id)))
     }
 }
 
@@ -172,25 +196,12 @@ impl<TSocket> OutboundUpgrade<TSocket> for ProtocolConfig
 where
     TSocket: AsyncWrite + AsyncRead + Unpin + Send + 'static,
 {
-    type Output = (Framed<TSocket, GossipsubCodec>, PeerKind);
+    type Output = (GossipsubStream<TSocket>, PeerKind);
     type Error = Infallible;
     type Future = Pin<Box<dyn Future<Output = Result<Self::Output, Self::Error>> + Send>>;
 
     fn upgrade_outbound(self, socket: TSocket, protocol_id: Self::Info) -> Self::Future {
-        Box::pin(future::ok((
-            Framed::new(
-                socket,
-                GossipsubCodec::new(
-                    self.default_max_transmit_size,
-                    self.validation_mode,
-                    self.max_transmit_sizes,
-                    self.max_publish_messages,
-                    self.max_control_message_size,
-                    self.max_control_messages,
-                ),
-            ),
-            protocol_id.kind,
-        )))
+        Box::pin(future::ok(self.selected_stream(socket, protocol_id)))
     }
 }
 
@@ -203,6 +214,7 @@ pub struct GossipsubCodec {
     validation_mode: ValidationMode,
     /// The codec to handle common encoding/decoding of protobuf messages
     codec: prost_codec::Codec<proto::Rpc>,
+    capture: Option<Box<FrameCapture>>,
     /// Maximum transmit sizes per topic, with a default if not specified.
     max_transmit_sizes: HashMap<TopicHash, usize>,
     /// The max number of publish messages to decode in a single RPC.
@@ -228,11 +240,22 @@ impl GossipsubCodec {
             global_max_transmit_size,
             validation_mode,
             codec,
+            capture: None,
             max_transmit_sizes,
             max_publish_messages,
             max_control_message_size,
             max_control_messages,
         }
+    }
+
+    pub(crate) fn prepare_frame(&mut self, owner: Option<FrameOwner>) {
+        if let Some(capture) = &mut self.capture {
+            capture.prepare(owner);
+        }
+    }
+
+    pub(crate) fn take_frame(&mut self) -> Option<ObjectFrame> {
+        self.capture.as_mut()?.take_frame()
     }
 
     /// Get the max transmit size for a given topic if it exists.
@@ -296,7 +319,33 @@ impl Encoder for GossipsubCodec {
     type Error = prost_codec::Error;
 
     fn encode(&mut self, item: Self::Item<'_>, dst: &mut BytesMut) -> Result<(), Self::Error> {
-        self.codec.encode(item, dst)
+        let start = dst.len();
+        self.codec.encode(item, dst)?;
+        if let Some(capture) = &mut self.capture
+            && let Some(frame) = dst.get(start..)
+        {
+            capture.encoded(frame, |frame| {
+                let mut message = frame;
+                if !consume_message_prefix(&mut message, frame.len()).ok()? {
+                    return None;
+                }
+                let (tag, _) = decode_field_tag(&mut message).ok()?;
+                match tag {
+                    2 => prost_codec::object_value_ranges(
+                        frame,
+                        Some(2),
+                        &[1, 2, 3, 4, 5, 6],
+                        2,
+                        [0, 0],
+                    ),
+                    10 => {
+                        prost_codec::object_value_ranges(frame, Some(10), &[1, 2, 3, 4], 3, [2, 4])
+                    }
+                    _ => None,
+                }
+            });
+        }
+        Ok(())
     }
 }
 
@@ -944,9 +993,11 @@ mod tests {
         // Create RPC with 501 IDONTWANT messages (one over the per-type limit)
         let rpc = proto::Rpc {
             control: Some(proto::ControlMessage {
-                idontwant: (0..501).map(|_| proto::ControlIDontWant {
-                    message_ids: vec![vec![0u8]],
-                }).collect(),
+                idontwant: (0..501)
+                    .map(|_| proto::ControlIDontWant {
+                        message_ids: vec![vec![0u8]],
+                    })
+                    .collect(),
                 ..Default::default()
             }),
             ..Default::default()
@@ -1143,8 +1194,14 @@ mod tests {
         let mut buf = BytesMut::new();
         buf.extend_from_slice(&frame[..prefix_len + 1]);
 
-        let mut decoder =
-            GossipsubCodec::new(1000, ValidationMode::Anonymous, HashMap::new(), 5000, 5000, 500);
+        let mut decoder = GossipsubCodec::new(
+            1000,
+            ValidationMode::Anonymous,
+            HashMap::new(),
+            5000,
+            5000,
+            500,
+        );
         let err = decoder
             .decode(&mut buf)
             .unwrap_err()

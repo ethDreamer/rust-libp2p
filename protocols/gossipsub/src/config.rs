@@ -141,6 +141,11 @@ impl Config {
         self.protocol.clone()
     }
 
+    /// Observe positive selected MeshSub I/O and opt-in native outbound frame bytes.
+    pub fn set_protocol_io_observer(&mut self, observer: libp2p_core::protocol_io::Observer) {
+        self.protocol.io_observer = Some(observer);
+    }
+
     // Overlay network parameters.
     /// Number of heartbeats to keep in the `memcache` (default is 5).
     pub fn history_length(&self) -> usize {

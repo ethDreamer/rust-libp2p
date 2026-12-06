@@ -48,6 +48,7 @@ pub mod connection;
 pub mod either;
 pub mod muxing;
 pub mod peer_record;
+pub mod protocol_io;
 pub mod signed_envelope;
 pub mod transport;
 pub mod upgrade;
