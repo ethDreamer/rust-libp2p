@@ -48,7 +48,7 @@ impl Action {
 /// Uses only copied topic and ID bytes and exact lengths, never the receive buffer or payload.
 #[derive(Debug)]
 pub struct PendingPartition {
-    receipt: ReceivedFrame,
+    receipt: Option<ReceivedFrame>,
     observer: Observer,
     length: usize,
     observed_at: Instant,
@@ -91,7 +91,7 @@ impl PendingPartition {
             return None;
         };
         Some(Self {
-            receipt,
+            receipt: Some(receipt),
             observer: observer.clone(),
             length: frame.len(),
             observed_at: Instant::now(),
@@ -100,7 +100,14 @@ impl PendingPartition {
         })
     }
 
-    pub(crate) fn settle<'a>(self, mut lookup: impl FnMut(&[u8], Instant) -> Owner<'a>) {
+    pub(crate) fn settle<'a>(mut self, lookup: impl FnMut(&[u8], Instant) -> Owner<'a>) {
+        self.settle_with(lookup);
+    }
+
+    fn settle_with<'a>(&mut self, mut lookup: impl FnMut(&[u8], Instant) -> Owner<'a>) {
+        let Some(receipt) = self.receipt.take() else {
+            return;
+        };
         let mut frame = PartitionFrame::default();
         let classified = classify(
             &self.observer,
@@ -110,7 +117,15 @@ impl PendingPartition {
             |id| lookup(id, self.observed_at),
         );
         frame.finish(self.length, classified.is_some());
-        self.receipt.settle(&mut frame);
+        receipt.settle(&mut frame);
+    }
+}
+
+impl Drop for PendingPartition {
+    fn drop(&mut self) {
+        // Prost accepted the frame. Keep established ownership and expose the reference
+        // evidence lost before behavior dispatch, including any header that depends on it.
+        self.settle_with(|_, _| Owner::Remainder(PartitionLabel::CaptureLoss));
     }
 }
 
@@ -805,13 +820,23 @@ mod tests {
                 validation_mode: ValidationMode::Anonymous,
                 ..Default::default()
             };
+            let mut wire = MIXED.to_vec();
+            wire.push(0x81);
             let (mut stream, _) =
-                config.selected_stream(Cursor::new(MIXED.to_vec()), GOSSIPSUB_1_3_0_PROTOCOL);
+                config.selected_stream(Cursor::new(wire), GOSSIPSUB_1_3_0_PROTOCOL);
             let rpc = stream.next().await.unwrap().unwrap();
-            drop(stream);
-            assert_eq!(counts.settled(), 0);
+            assert_eq!(counts.0.lock().unwrap().0, MIXED.len() + 1);
             drop(rpc);
-            assert_eq!(counts.bytes(UnclassifiedIo), MIXED.len());
+            assert_eq!(counts.bytes(Topic(0)), 10);
+            assert_eq!(counts.bytes(Topic(1)), 19);
+            assert_eq!(counts.bytes(UnknownField), 3);
+            assert_eq!(counts.bytes(SharedFraming), 1);
+            assert_eq!(counts.bytes(CaptureLoss), 7);
+            assert_eq!(counts.bytes(UnclassifiedIo), 0);
+            assert_eq!(counts.settled(), MIXED.len());
+            drop(stream);
+            assert_eq!(counts.bytes(UnclassifiedIo), 1);
+            assert_eq!(counts.settled(), MIXED.len() + 1);
         });
     }
 
