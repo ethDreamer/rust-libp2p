@@ -1629,6 +1629,7 @@ fn test_partial_messages_two_node_exchange() {
         ConnectionId::new_unchecked(0),
         HandlerEvent::Message {
             partition: None,
+            ihave_topics: None,
             rpc: RpcIn {
                 messages: vec![],
                 subscriptions: vec![],
@@ -1906,6 +1907,7 @@ fn test_partial_messages_no_redundant_response_on_receive() {
         ConnectionId::new_unchecked(0),
         HandlerEvent::Message {
             partition: None,
+            ihave_topics: None,
             rpc: RpcIn {
                 messages: vec![],
                 subscriptions: vec![],

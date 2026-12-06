@@ -431,6 +431,45 @@ fn classify<'wire, 'lookup: 'wire>(
     (depth == 0).then_some(())
 }
 
+/// Agreement of the original topic fields in one native IHAVE entry.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum IHaveTopic {
+    Known,
+    Unresolved,
+    CaptureLoss,
+}
+
+/// Keep only the flags in the same order as prost joins repeated IHAVE entries,
+/// including entries from repeated singular ControlMessage containers.
+pub(super) fn ihave_topics(frame: &[u8], prefix: usize, kept: usize) -> Option<Box<[IHaveTopic]>> {
+    if kept > MAX_REQUEST_IDS {
+        return None;
+    }
+    let mut body = frame.get(prefix..)?;
+    let mut topics = Vec::with_capacity(kept);
+    let mut budget = MAX_ACTIONS;
+    while topics.len() < kept {
+        budget = budget.checked_sub(1)?;
+        let field = WireField::read(&mut body)?;
+        if field.tag != 3 {
+            continue;
+        }
+        let mut control = field.value?;
+        while !control.is_empty() && topics.len() < kept {
+            budget = budget.checked_sub(1)?;
+            let field = WireField::read(&mut control)?;
+            if field.tag == 1 {
+                topics.push(match topic(field.value?, 1) {
+                    Some(Some(_)) => IHaveTopic::Known,
+                    Some(None) => IHaveTopic::Unresolved,
+                    None => IHaveTopic::CaptureLoss,
+                });
+            }
+        }
+    }
+    Some(topics.into_boxed_slice())
+}
+
 /// Maximum number of local native IDs retained for receive-side reference evidence.
 pub const MAX_CACHED_IDS: usize = 4_096;
 /// Maximum number of distinct peer advertisements considered by one outbound request.
@@ -560,13 +599,42 @@ impl ReceiveTopics {
     }
 }
 
+#[derive(Debug)]
+pub(crate) enum ReferenceTopic {
+    Known(TopicHash),
+    Unresolved,
+    CaptureLoss,
+}
+
+impl ReferenceTopic {
+    pub(crate) fn observe(&mut self, source: IHaveTopic, topic: &TopicHash) {
+        if source == IHaveTopic::CaptureLoss {
+            *self = Self::CaptureLoss;
+        } else if source != IHaveTopic::Known
+            || matches!(self, Self::Known(previous) if previous != topic)
+        {
+            if !matches!(self, Self::CaptureLoss) {
+                *self = Self::Unresolved;
+            }
+        }
+    }
+
+    fn owner(&self) -> Owner<'_> {
+        match self {
+            Self::Known(topic) => Owner::Topic(topic.as_str().as_bytes()),
+            Self::Unresolved => unresolved(),
+            Self::CaptureLoss => Owner::Remainder(PartitionLabel::CaptureLoss),
+        }
+    }
+}
+
 /// Provenance travels through native admission with the exact final ID order at generation.
 #[derive(Debug, Default)]
 pub(crate) enum ReferenceTopics {
     #[default]
     None,
     Single(Instant, TopicHash),
-    Request(Instant, Box<[Option<TopicHash>]>),
+    Request(Instant, Box<[ReferenceTopic]>),
     Lost,
 }
 
@@ -583,11 +651,7 @@ impl ReferenceTopics {
                 }
                 Self::Request(seen, topics) if live(*seen, now) => topics.get(index).map_or(
                     Owner::Remainder(PartitionLabel::CaptureLoss),
-                    |evidence| {
-                        evidence.as_ref().map_or_else(unresolved, |topic| {
-                            Owner::Topic(topic.as_str().as_bytes())
-                        })
-                    },
+                    ReferenceTopic::owner,
                 ),
                 Self::Lost => Owner::Remainder(PartitionLabel::CaptureLoss),
                 _ => unresolved(),

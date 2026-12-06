@@ -65,7 +65,7 @@ use crate::{
     peer_score::{PeerScore, PeerScoreParams, PeerScoreState, PeerScoreThresholds, RejectReason},
     protocol::{
         SIGNING_PREFIX,
-        partition::{MAX_REQUEST_IDS, ReceiveTopics, ReferenceTopics},
+        partition::{IHaveTopic, MAX_REQUEST_IDS, ReceiveTopics, ReferenceTopic, ReferenceTopics},
     },
     queue::{Queue, QueuedRpc},
     rpc_proto::proto,
@@ -1397,9 +1397,23 @@ where
         }
     }
 
+    #[cfg(test)]
+    fn handle_ihave(&mut self, peer_id: &PeerId, ihave_msgs: Vec<(TopicHash, Vec<MessageId>)>) {
+        self.handle_ihave_with_topics(
+            peer_id,
+            ihave_msgs
+                .into_iter()
+                .map(|(topic, ids)| (topic, ids, IHaveTopic::Known)),
+        );
+    }
+
     /// Handles an IHAVE control message. Checks our cache of messages. If the message is unknown,
     /// requests it with an IWANT control message.
-    fn handle_ihave(&mut self, peer_id: &PeerId, ihave_msgs: Vec<(TopicHash, Vec<MessageId>)>) {
+    fn handle_ihave_with_topics(
+        &mut self,
+        peer_id: &PeerId,
+        ihave_msgs: impl IntoIterator<Item = (TopicHash, Vec<MessageId>, IHaveTopic)>,
+    ) {
         // We ignore IHAVE gossip from any peer whose score is below the gossip threshold
         if let (true, score) = self
             .peer_score
@@ -1442,10 +1456,10 @@ where
         let mut iwant_ids = HashSet::new();
         let mut provenance = self
             .transmit_partition
-            .then(HashMap::<MessageId, Option<TopicHash>>::new);
+            .then(HashMap::<MessageId, ReferenceTopic>::new);
         let seen = self.transmit_partition.then(Instant::now);
 
-        for (topic, ids) in ihave_msgs {
+        for (topic, ids, source) in ihave_msgs {
             // only process the message if we are subscribed
             if !self.mesh.contains_key(&topic) {
                 tracing::debug!(
@@ -1478,16 +1492,19 @@ where
             }) {
                 if let Some(entries) = &mut provenance {
                     if let Some(existing) = entries.get_mut(&id) {
-                        if existing.as_ref() != Some(&topic) {
-                            *existing = None;
-                        }
+                        existing.observe(source, &topic);
                     } else if entries.len() == MAX_REQUEST_IDS
                         || id.0.len() > 48
                         || topic.as_str().len() > 96
                     {
                         provenance = None;
                     } else {
-                        entries.insert(id.clone(), Some(topic.clone()));
+                        let observed = match source {
+                            IHaveTopic::Known => ReferenceTopic::Known(topic.clone()),
+                            IHaveTopic::Unresolved => ReferenceTopic::Unresolved,
+                            IHaveTopic::CaptureLoss => ReferenceTopic::CaptureLoss,
+                        };
+                        entries.insert(id.clone(), observed);
                     }
                 }
                 // have not seen this message and are not currently requesting it
@@ -1546,7 +1563,7 @@ where
                         seen,
                         iwant_ids_vec
                             .iter()
-                            .map(|id| entries.remove(id).flatten())
+                            .map(|id| entries.remove(id).unwrap_or(ReferenceTopic::CaptureLoss))
                             .collect(),
                     ),
                     None => ReferenceTopics::Lost,
@@ -3715,6 +3732,7 @@ where
                 rpc,
                 invalid_messages,
                 partition,
+                ihave_topics,
             } => {
                 if let Some(partition) = partition {
                     partition.settle(|id, observed_at| {
@@ -3806,7 +3824,12 @@ where
                             topic_hash,
                             message_ids,
                         }) => {
-                            ihave_msgs.push((topic_hash, message_ids));
+                            let topic = ihave_topics
+                                .as_deref()
+                                .and_then(|evidence| evidence.get(ihave_msgs.len()))
+                                .copied()
+                                .unwrap_or(IHaveTopic::CaptureLoss);
+                            ihave_msgs.push((topic_hash, message_ids, topic));
                         }
                         ControlAction::IWant(IWant { message_ids }) => {
                             self.handle_iwant(&propagation_source, message_ids)
@@ -3846,7 +3869,7 @@ where
                     }
                 }
                 if !ihave_msgs.is_empty() {
-                    self.handle_ihave(&propagation_source, ihave_msgs);
+                    self.handle_ihave_with_topics(&propagation_source, ihave_msgs);
                 }
                 if !graft_msgs.is_empty() {
                     self.handle_graft(&propagation_source, graft_msgs);

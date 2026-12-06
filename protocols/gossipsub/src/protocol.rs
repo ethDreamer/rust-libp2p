@@ -156,7 +156,7 @@ impl UpgradeInfo for ProtocolConfig {
 pub(crate) type GossipsubStream<T> = Framed<ProtocolStream<T>, GossipsubCodec>;
 
 impl ProtocolConfig {
-    fn selected_stream<T: AsyncRead + AsyncWrite + Unpin>(
+    pub(crate) fn selected_stream<T: AsyncRead + AsyncWrite + Unpin>(
         self,
         socket: T,
         protocol_id: ProtocolId,
@@ -189,6 +189,7 @@ impl ProtocolConfig {
                 }));
             }
             if observer.0.observes_partition(Direction::Transmit) {
+                codec.observe_ihave = true;
                 codec.transmit = Some(Box::new(WritePartition {
                     observer,
                     layout: Layout::default(),
@@ -238,6 +239,7 @@ pub struct GossipsubCodec {
     codec: prost_codec::Codec<proto::Rpc>,
     capture: Option<Box<FrameCapture>>,
     receive: Option<Box<ReadPartition>>,
+    observe_ihave: bool,
     transmit: Option<Box<WritePartition>>,
     /// Maximum transmit sizes per topic, with a default if not specified.
     max_transmit_sizes: HashMap<TopicHash, usize>,
@@ -280,6 +282,7 @@ impl GossipsubCodec {
             codec,
             capture: None,
             receive: None,
+            observe_ihave: false,
             transmit: None,
             max_transmit_sizes,
             max_publish_messages,
@@ -479,16 +482,26 @@ impl Decoder for GossipsubCodec {
 
         // Safe to decode with prost. The optional observer walks the unmodified wire frame.
         let mut partition = None;
-        let decoded = if let Some(read) = &mut self.receive {
-            self.codec.decode_inspecting(src, |frame, prefix| {
-                let receipt = read.receive.claim(frame.len());
-                partition = read.layout.pending_or_settle(
-                    receipt,
-                    &read.observer,
-                    frame,
-                    prefix,
-                    &mut read.scratch,
-                );
+        let mut ihave_topics = None;
+        let decoded = if self.observe_ihave || self.receive.is_some() {
+            self.codec.decode_inspecting(src, |frame, prefix, rpc| {
+                if self.observe_ihave
+                    && let Some(control) = &rpc.control
+                    && !control.ihave.is_empty()
+                {
+                    let kept = control.ihave.len().min(self.max_control_messages);
+                    ihave_topics = partition::ihave_topics(frame, prefix, kept);
+                }
+                if let Some(read) = &mut self.receive {
+                    let receipt = read.receive.claim(frame.len());
+                    partition = read.layout.pending_or_settle(
+                        receipt,
+                        &read.observer,
+                        frame,
+                        prefix,
+                        &mut read.scratch,
+                    );
+                }
             })?
         } else {
             self.codec.decode(src)?
@@ -857,6 +870,7 @@ impl Decoder for GossipsubCodec {
 
         Ok(Some(HandlerEvent::Message {
             partition: partition.map(Box::new),
+            ihave_topics,
             rpc: RpcIn {
                 messages,
                 subscriptions: rpc

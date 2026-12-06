@@ -677,6 +677,7 @@ fn test_ignore_rpc_from_peers_below_graylist_threshold() {
         ConnectionId::new_unchecked(0),
         HandlerEvent::Message {
             partition: None,
+            ihave_topics: None,
             rpc: RpcIn {
                 messages: vec![raw_message1],
                 subscriptions: vec![subscription.clone()],
@@ -706,6 +707,7 @@ fn test_ignore_rpc_from_peers_below_graylist_threshold() {
         ConnectionId::new_unchecked(0),
         HandlerEvent::Message {
             partition: None,
+            ihave_topics: None,
             rpc: RpcIn {
                 messages: vec![raw_message3],
                 subscriptions: vec![subscription],
@@ -1305,6 +1307,7 @@ fn test_scoring_p4_invalid_signature() {
         ConnectionId::new_unchecked(0),
         HandlerEvent::Message {
             partition: None,
+            ihave_topics: None,
             rpc: RpcIn {
                 messages: vec![],
                 subscriptions: vec![],
@@ -2097,6 +2100,7 @@ fn test_subscribe_and_graft_with_negative_score() {
                         connection_id,
                         HandlerEvent::Message {
                             partition: None,
+                            ihave_topics: None,
                             rpc: proto_to_message(&rpc.into_protobuf()),
                             invalid_messages: vec![],
                         },

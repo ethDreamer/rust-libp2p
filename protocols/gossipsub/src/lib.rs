@@ -109,7 +109,7 @@ mod protocol;
 mod queue;
 
 #[doc(hidden)]
-pub use protocol::partition::PendingPartition;
+pub use protocol::partition::{IHaveTopic, PendingPartition};
 pub use protocol::partition::{MAX_CACHED_IDS, MAX_REFERENCE_AGE, MAX_REQUEST_IDS};
 mod rpc_proto;
 mod subscription_filter;

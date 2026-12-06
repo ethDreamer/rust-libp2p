@@ -218,6 +218,7 @@ fn test_handle_iwant_msg_but_already_sent_idontwant() {
         ConnectionId::new_unchecked(0),
         HandlerEvent::Message {
             partition: None,
+            ihave_topics: None,
             rpc,
             invalid_messages: vec![],
         },
@@ -878,4 +879,111 @@ fn iwant_partition_evidence_follows_native_shuffle_and_truncation() {
         }
     }
     assert_eq!(requests, 1);
+}
+
+#[test]
+fn raw_ihave_topic_fields_control_actual_iwant_attribution() {
+    use crate::protocol::GOSSIPSUB_1_3_0_PROTOCOL;
+    use futures::{SinkExt, StreamExt, io::Cursor};
+    use libp2p_core::protocol_io::{
+        Direction, ObjectBytes, ObjectKey, ObjectPath, Observe, Observer, PartitionLabel,
+    };
+    use std::{
+        sync::{Arc, Mutex},
+        task::{Context, Poll},
+    };
+
+    #[derive(Default)]
+    struct Capture(Mutex<Vec<(PartitionLabel, usize)>>);
+
+    impl Observe for Capture {
+        fn received(&self, _: usize) {}
+        fn transmitted(&self, _: usize) {}
+        fn observes_object(&self, _: ObjectPath, _: &[u8]) -> bool {
+            false
+        }
+        fn transmitted_object(&self, _: &ObjectKey, _: ObjectBytes) {}
+        fn unresolved_object(&self, _: usize) {}
+        fn observes_partition(&self, direction: Direction) -> bool {
+            matches!(direction, Direction::Transmit)
+        }
+        fn topic_category(&self, topic: &[u8]) -> PartitionLabel {
+            assert_eq!(topic, b"ptc");
+            PartitionLabel::Topic(0)
+        }
+        fn partitioned(&self, direction: Direction, label: PartitionLabel, bytes: usize) {
+            assert!(matches!(direction, Direction::Transmit));
+            self.0.lock().unwrap().push((label, bytes));
+        }
+    }
+
+    futures::executor::block_on(async {
+        for (first, overflow, expected) in [
+            (b"agg", false, PartitionLabel::UnresolvedTopic),
+            (b"ptc", false, PartitionLabel::Topic(0)),
+            (b"ptc", true, PartitionLabel::CaptureLoss),
+        ] {
+            let capture = Arc::new(Capture::default());
+            let mut config = ConfigBuilder::default()
+                .max_control_messages_sent(1)
+                .build()
+                .unwrap();
+            config.set_protocol_io_observer(Observer(capture.clone()));
+            let (mut gs, _, _, topics) = DefaultBehaviourTestBuilder::default()
+                .peer_no(config.mesh_n_high())
+                .topics(vec!["agg".into(), "ptc".into()])
+                .to_subscribe(false)
+                .gs_config(config.clone())
+                .create_network();
+            let (peer, mut queue) = add_peer(&mut gs, &topics, false, false);
+
+            let mut rpc = Vec::new();
+            if overflow {
+                // Valid unsupported top-level fields that exhaust only the optional walk.
+                for _ in 0..8_192 {
+                    rpc.extend_from_slice(&[0x70, 0]);
+                }
+            }
+            rpc.extend_from_slice(&[0x1a, 15, 0x0a, 13, 0x0a, 3]);
+            rpc.extend_from_slice(first);
+            rpc.extend_from_slice(b"\x0a\x03ptc\x12\x01X");
+            let mut wire = Vec::new();
+            prost::encoding::encode_varint(rpc.len() as u64, &mut wire);
+            wire.extend_from_slice(&rpc);
+
+            let (mut read, _) = config
+                .protocol_config()
+                .selected_stream(Cursor::new(wire), GOSSIPSUB_1_3_0_PROTOCOL);
+            let event = read.next().await.unwrap().unwrap();
+            let HandlerEvent::Message { rpc, .. } = &event else {
+                panic!("expected a decoded RPC");
+            };
+            assert!(rpc.control_msgs.iter().any(|msg| matches!(msg,
+                ControlAction::IHave(IHave { topic_hash, .. }) if topic_hash.as_str() == "ptc")));
+            gs.on_connection_handler_event(peer, ConnectionId::new_unchecked(1), event);
+
+            let mut context = Context::from_waker(futures::task::noop_waker_ref());
+            let mut requested = 0;
+            while let Poll::Ready(queued) = queue.poll_pop(&mut context) {
+                if let RpcOut::IWant(IWant { message_ids }) = &queued.message {
+                    requested += 1;
+                    assert_eq!(message_ids, &[MessageId::new(b"X")]);
+                    let (mut write, _) = config
+                        .protocol_config()
+                        .selected_stream(Cursor::new(Vec::new()), GOSSIPSUB_1_3_0_PROTOCOL);
+                    write
+                        .codec_mut()
+                        .prepare_frame(None, None, queued.references);
+                    write.feed(queued.message.into_protobuf()).await.unwrap();
+                    let partition = write.codec_mut().take_partition();
+                    write.arm_partition(partition);
+                    write.flush().await.unwrap();
+                }
+            }
+            assert_eq!(requested, 1);
+            let captured = capture.0.lock().unwrap();
+            assert!(captured.iter().all(|(label, _)| *label == expected));
+            assert_eq!(captured.iter().map(|(_, bytes)| *bytes).sum::<usize>(), 8);
+        }
+    });
 }

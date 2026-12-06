@@ -639,6 +639,7 @@ fn test_validation_error_message_size_too_large_topic_specific() {
         ConnectionId::new_unchecked(0),
         HandlerEvent::Message {
             partition: None,
+            ihave_topics: None,
             rpc: RpcIn {
                 messages: vec![raw_message],
                 subscriptions: vec![],
@@ -700,6 +701,7 @@ fn test_validation_error_message_size_too_large_topic_specific() {
     match decoded {
         HandlerEvent::Message {
             partition: None,
+            ihave_topics: None,
             rpc,
             invalid_messages,
         } => {
@@ -751,6 +753,7 @@ fn test_validation_message_size_within_topic_specific() {
         ConnectionId::new_unchecked(0),
         HandlerEvent::Message {
             partition: None,
+            ihave_topics: None,
             rpc: RpcIn {
                 messages: vec![raw_message],
                 subscriptions: vec![],
@@ -812,6 +815,7 @@ fn test_validation_message_size_within_topic_specific() {
     match decoded {
         HandlerEvent::Message {
             partition: None,
+            ihave_topics: None,
             rpc,
             invalid_messages,
         } => {

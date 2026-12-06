@@ -210,6 +210,7 @@ fn parses_idontwant() {
         ConnectionId::new_unchecked(0),
         HandlerEvent::Message {
             partition: None,
+            ihave_topics: None,
             rpc,
             invalid_messages: vec![],
         },

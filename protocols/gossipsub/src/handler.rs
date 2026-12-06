@@ -39,7 +39,10 @@ use prometheus_client::metrics::counter::Counter;
 
 use crate::{
     ValidationError,
-    protocol::{GossipsubStream, ProtocolConfig, partition::PendingPartition},
+    protocol::{
+        GossipsubStream, ProtocolConfig,
+        partition::{IHaveTopic, PendingPartition},
+    },
     queue::Queue,
     rpc_proto::proto,
     types::{ControlAction, IDontWant, PeerKind, RawMessage, RpcIn, RpcOut},
@@ -56,6 +59,8 @@ pub enum HandlerEvent {
         rpc: RpcIn,
         /// A bounded wire classification waiting for behavior-owned native reference evidence.
         partition: Option<Box<PendingPartition>>,
+        /// Original topic-field agreement for the retained native IHAVE entries in order.
+        ihave_topics: Option<Box<[IHaveTopic]>>,
         /// Any invalid messages that were received in the RPC, along with the associated
         /// validation error.
         invalid_messages: Vec<(RawMessage, ValidationError)>,

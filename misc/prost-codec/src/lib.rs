@@ -64,7 +64,7 @@ where
     type Error = Error;
 
     fn decode(&mut self, src: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
-        self.decode_inspecting(src, |_, _| {})
+        self.decode_inspecting(src, |_, _, _| {})
     }
 }
 
@@ -74,7 +74,7 @@ impl<In, Out: Message + Default> Codec<In, Out> {
     pub fn decode_inspecting(
         &mut self,
         src: &mut BytesMut,
-        inspect: impl FnOnce(&[u8], usize),
+        inspect: impl FnOnce(&[u8], usize, &Out),
     ) -> Result<Option<Out>, Error> {
         let (message_length, remaining) = match unsigned_varint::decode::usize(src) {
             Ok((len, remaining)) => (len, remaining),
@@ -109,7 +109,7 @@ impl<In, Out: Message + Default> Codec<In, Out> {
         message_bytes.advance(varint_length);
         let message = Out::decode(message_bytes)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        inspect(&frame, varint_length);
+        inspect(&frame, varint_length, &message);
 
         Ok(Some(message))
     }
